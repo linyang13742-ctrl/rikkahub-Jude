@@ -58,6 +58,7 @@ object BatchFileTranscriber {
                 is ASRProviderSetting.ElevenLabsRealtime -> transcribeElevenLabs(file, provider, client)
                 is ASRProviderSetting.DashScope -> transcribeDashScope(file, provider, client)
                 is ASRProviderSetting.Volcengine -> transcribeVolcengine(file, provider, client)
+                is ASRProviderSetting.OpenAICompatible -> transcribeOpenAiCompatible(file, provider, client)
             }.trim()
             if (text.isBlank()) Result.failure(IllegalStateException("Empty transcript"))
             else Result.success(text)
@@ -482,3 +483,32 @@ object BatchFileTranscriber {
         return result
     }
 }
+
+    private fun transcribeOpenAiCompatible(
+        file: File,
+        provider: ASRProviderSetting.OpenAICompatible,
+        client: OkHttpClient,
+    ): String {
+        require(provider.apiKey.isNotBlank()) { "OpenAI compatible ASR apiKey is blank" }
+        val base = provider.baseUrl.trim().trimEnd('/')
+        val url = if (base.endsWith("/audio/transcriptions")) base else "$base/audio/transcriptions"
+        val mime = guessMime(file)
+        val bodyBuilder = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("file", file.name, file.asRequestBody(mime.toMediaType()))
+            .addFormDataPart("model", provider.model.trim().ifBlank { "whisper-1" })
+        if (provider.language.isNotBlank()) bodyBuilder.addFormDataPart("language", provider.language.trim())
+        if (provider.prompt.isNotBlank()) bodyBuilder.addFormDataPart("prompt", provider.prompt.trim())
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("Authorization", "Bearer ${provider.apiKey.trim()}")
+            .post(bodyBuilder.build())
+            .build()
+        client.newCall(request).execute().use { response ->
+            val raw = response.body.string()
+            if (!response.isSuccessful) error("OpenAI compatible transcription HTTP ${response.code}")
+            val text = JSONObject(raw).optString("text").trim()
+            if (text.isBlank()) error("Empty transcript")
+            return text
+        }
+    }

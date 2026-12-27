@@ -86,6 +86,25 @@ sealed class ASRProviderSetting {
     }
 
     @Serializable
+    @SerialName("openai_compatible")
+    data class OpenAICompatible(
+        override val id: Uuid = Uuid.random(),
+        override val name: String = "通用接口 ASR",
+        val apiKey: String = "",
+        val baseUrl: String = "https://api.openai.com/v1",
+        val model: String = "whisper-1",
+        val language: String = "",
+        val prompt: String = "",
+    ) : ASRProviderSetting() {
+        override fun copyProvider(
+            id: Uuid,
+            name: String,
+        ): ASRProviderSetting {
+            return this.copy(id = id, name = name)
+        }
+    }
+
+    @Serializable
     @SerialName("elevenlabs_realtime")
     data class ElevenLabsRealtime(
         override val id: Uuid = Uuid.random(),
@@ -108,6 +127,7 @@ sealed class ASRProviderSetting {
                 DashScope::class,
                 Volcengine::class,
                 ElevenLabsRealtime::class,
+                OpenAICompatible::class,
             )
         }
     }

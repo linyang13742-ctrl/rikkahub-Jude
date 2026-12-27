@@ -2199,6 +2199,7 @@ class ChatService(
     ) {
         val settings = settingsStore.settingsFlow.first()
         val assistant = settings.getAssistantById(conversation.assistantId) ?: settings.getCurrentAssistant()
+        if (assistant.contextMessageLimitEnabled) return
         val config = if (assistant.allowConversationSystemPrompt) {
             conversation.autoCompressConfig
         } else {

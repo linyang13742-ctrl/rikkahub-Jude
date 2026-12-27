@@ -38,6 +38,7 @@ import me.rerere.ai.ui.SYSTEM_PROMPT_STABLE_SECTION
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.limitContextBySteps
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.handleMessageChunk
 import me.rerere.ai.util.GenerationRequestCorrelation
@@ -92,6 +93,16 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 private const val TAG = "GenerationHandler"
 // The implementation lives in the public source set, so the shared generation layer matches its wire name.
 private const val SENTINEL_OBSERVE_TOOL_NAME = "sentinel_observe"
+
+internal fun contextMessagesForGeneration(
+    assistant: Assistant,
+    messages: List<UIMessage>,
+): List<UIMessage> = if (assistant.contextMessageLimitEnabled) {
+    val limit = assistant.contextMessageSize.coerceIn(1, 512)
+    messages.limitContextBySteps(limit)
+} else {
+    messages
+}
 
 internal fun List<UIMessage>.withoutUnavailableHeartbeatSentinelHistory(
     availableToolNames: Set<String>,
@@ -248,7 +259,7 @@ class GenerationHandler(
         val resumesPendingTools = initialMessages.lastOrNull()?.getTools()?.any { it.canResumeExecution } == true
         val continuationBoundary = initialMessages.size - if (resumesPendingTools) 1 else 0
         val initialPrefix = initialMessages.take(continuationBoundary)
-        var stablePrefix = initialPrefix
+        var stablePrefix = contextMessagesForGeneration(assistant, initialPrefix)
         var activeCallSummary = voiceCallSummaryPrompt
         var activeContextSummary = conversationContextSummary
         var activeUsageContextVersion = conversationUsageContextVersion

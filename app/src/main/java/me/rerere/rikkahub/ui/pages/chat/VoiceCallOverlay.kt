@@ -731,7 +731,7 @@ fun VoiceCallOverlay(
         submittingCallAsr = true
         callScope.launch {
             callAsr.stop()
-            val completed = withTimeoutOrNull(2_500) {
+            val completed = withTimeoutOrNull(30_000) {
                 callAsr.state.first { !it.isRecording }
             }
             val result = callAsr.state.value

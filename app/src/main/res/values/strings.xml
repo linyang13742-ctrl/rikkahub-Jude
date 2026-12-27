@@ -1449,5 +1449,6 @@
   <string name="compression_time_existing_hint">Switching changes time handling for subsequent requests and does not automatically rewrite the saved summary.</string>
   <string name="compression_time_assistant_default">Time reminders for new conversations</string>
   <string name="compression_operation_in_progress">Working…</string>
+  <string name="compression_context_auto_switch">Auto compression</string>
 </resources>
 

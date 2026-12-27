@@ -108,6 +108,7 @@ internal fun autoCompressionPlan(
     chatModelSafetyTriggerTokens: Int? = null,
     fixedOverheadTokens: Long = 0L,
 ): AutoCompressionPlan? {
+    if (config?.enabled == false) return null
     val needsRecovery = conversation.compressedSummary.isNullOrBlank() &&
         conversation.activeCompressedMessageNodeIds.isNotEmpty()
     val keep = config?.keepRecentMessages?.takeIf { it > 0 } ?: DEFAULT_AUTO_COMPRESS_KEEP_RECENT
@@ -218,6 +219,7 @@ internal fun midTurnCompressionPlan(
     executedToolsInStep: List<UIMessagePart.Tool>,
     fixedOverheadTokens: Long = 0L,
 ): AutoCompressionPlan? {
+    if (config?.enabled == false) return null
     val visibleCount = conversation.visibleMessageNodes.size
     if (visibleCount <= 2) return null
     val keep = (config?.keepRecentMessages?.takeIf { it > 0 } ?: DEFAULT_AUTO_COMPRESS_KEEP_RECENT).coerceAtLeast(2)

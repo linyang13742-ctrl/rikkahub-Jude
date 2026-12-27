@@ -38,6 +38,7 @@ fun ASRProviderConfigure(
                     is ASRProviderSetting.DashScope -> "DashScope"
                     is ASRProviderSetting.Volcengine -> "Volcengine"
                     is ASRProviderSetting.ElevenLabsRealtime -> "ElevenLabs Scribe Realtime"
+                    is ASRProviderSetting.OpenAICompatible -> "通用接口 (OpenAI)"
                 },
                 onValueChange = {},
                 readOnly = true,
@@ -62,6 +63,7 @@ fun ASRProviderConfigure(
             is ASRProviderSetting.DashScope -> DashScopeASRConfiguration(setting, onValueChange)
             is ASRProviderSetting.Volcengine -> VolcengineASRConfiguration(setting, onValueChange)
             is ASRProviderSetting.ElevenLabsRealtime -> ElevenLabsRealtimeASRConfiguration(setting, onValueChange)
+            is ASRProviderSetting.OpenAICompatible -> OpenAICompatibleASRConfiguration(setting, onValueChange)
         }
     }
 }
@@ -357,6 +359,69 @@ private fun ElevenLabsRealtimeASRConfiguration(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+        )
+    }
+}
+
+@Composable
+private fun OpenAICompatibleASRConfiguration(
+    setting: ASRProviderSetting.OpenAICompatible,
+    onValueChange: (ASRProviderSetting) -> Unit,
+) {
+    FormItem(
+        label = { Text(stringResource(R.string.setting_asr_configure_api_key)) }
+    ) {
+        OutlinedTextField(
+            value = setting.apiKey,
+            onValueChange = { onValueChange(setting.copy(apiKey = it)) },
+            modifier = Modifier.fillMaxWidth(),
+            placeholder = { Text("sk-...") }
+        )
+    }
+
+    FormItem(
+        label = { Text("Base URL") }
+    ) {
+        OutlinedTextField(
+            value = setting.baseUrl,
+            onValueChange = { onValueChange(setting.copy(baseUrl = it)) },
+            modifier = Modifier.fillMaxWidth(),
+            placeholder = { Text("https://api.openai.com/v1") }
+        )
+    }
+
+    FormItem(
+        label = { Text(stringResource(R.string.setting_asr_configure_model)) }
+    ) {
+        OutlinedTextField(
+            value = setting.model,
+            onValueChange = { onValueChange(setting.copy(model = it)) },
+            modifier = Modifier.fillMaxWidth(),
+            placeholder = { Text("whisper-1") }
+        )
+    }
+
+    FormItem(
+        label = { Text(stringResource(R.string.setting_asr_configure_language)) },
+        description = { Text(stringResource(R.string.setting_asr_configure_language_iso_desc)) }
+    ) {
+        OutlinedTextField(
+            value = setting.language,
+            onValueChange = { onValueChange(setting.copy(language = it)) },
+            modifier = Modifier.fillMaxWidth(),
+            placeholder = { Text("zh") }
+        )
+    }
+
+    FormItem(
+        label = { Text(stringResource(R.string.setting_asr_configure_prompt)) }
+    ) {
+        OutlinedTextField(
+            value = setting.prompt,
+            onValueChange = { onValueChange(setting.copy(prompt = it)) },
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 2,
+            placeholder = { Text("Optional") }
         )
     }
 }

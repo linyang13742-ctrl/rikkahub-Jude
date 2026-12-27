@@ -202,8 +202,10 @@ fun ChatInput(
         settings.modeInjections,
         settings.lorebooks,
         settings.mcpServers,
+        assistant.contextMessageLimitEnabled,
+        showCompressDialog,
     ) {
-        value = withContext(Dispatchers.Default) {
+        value = if (assistant.contextMessageLimitEnabled && !showCompressDialog) 0L else withContext(Dispatchers.Default) {
             val overhead = estimateStaticContextOverheadTokens(settings, assistant, conversation)
             currentCompressionContextTokens(conversation, overhead)
         }
@@ -642,13 +644,15 @@ fun ChatInput(
                                     }
                                 }
                                 SubscriptionQuotaButton(model = compressionChatModel, compact = true)
-                                CompressionProgressButton(
-                                    isSettingsReady = !settings.init,
-                                    budget = compressionBudget,
-                                    usedTokens = compressionUsedTokens,
-                                    triggerTokens = compressionTrigger,
-                                    onClick = { dismissExpand(); onOpenCompressDialog() },
-                                )
+                                if (!assistant.contextMessageLimitEnabled) {
+                                    CompressionProgressButton(
+                                        isSettingsReady = !settings.init,
+                                        budget = compressionBudget,
+                                        usedTokens = compressionUsedTokens,
+                                        triggerTokens = compressionTrigger,
+                                        onClick = { dismissExpand(); onOpenCompressDialog() },
+                                    )
+                                }
                             }
                             Spacer(Modifier.width(8.dp))
 

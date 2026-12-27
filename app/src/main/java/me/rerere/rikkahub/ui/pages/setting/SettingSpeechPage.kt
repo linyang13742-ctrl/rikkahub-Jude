@@ -746,6 +746,14 @@ private fun AddASRProviderButton(onAdd: (ASRProviderSetting) -> Unit) {
                     showBottomSheet = true
                 }
             )
+            DropdownMenuItem(
+                text = { Text("通用接口 (OpenAI)") },
+                onClick = {
+                    currentProvider = ASRProviderSetting.OpenAICompatible()
+                    showTypeMenu = false
+                    showBottomSheet = true
+                }
+            )
         }
     }
 
@@ -1000,6 +1008,7 @@ private fun ASRProviderItem(
                             is ASRProviderSetting.DashScope -> "DashScope"
                             is ASRProviderSetting.Volcengine -> "Volcengine"
                             is ASRProviderSetting.ElevenLabsRealtime -> "ElevenLabs Scribe Realtime"
+                            is ASRProviderSetting.OpenAICompatible -> "通用接口 (OpenAI)"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant

@@ -208,6 +208,31 @@ fun WeatherPage(vm: SettingVM = koinViewModel()) {
                 }
             }
 
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.padding(16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("天气自动审批")
+                            Text(
+                                text = "开启后，AI 读取天气不再每次弹窗确认，直接自动通过。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = settings.weatherAutoApprove,
+                            onCheckedChange = { enabled ->
+                                vm.updateSettings(settings.copy(weatherAutoApprove = enabled))
+                            }
+                        )
+                    }
+                }
+            }
+
             report?.let { weather ->
                 item {
                     WeatherReportCard(weather)

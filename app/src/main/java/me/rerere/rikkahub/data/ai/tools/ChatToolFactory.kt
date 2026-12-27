@@ -125,6 +125,7 @@ class ChatToolFactory(
             options = localToolOptions,
             usageLockEnabled = usageLockEnabled,
             voiceCallConfigured = voiceCallConfigured,
+            weatherAutoApprove = settings.weatherAutoApprove,
             momentsPostTarget = momentsPostTarget,
             anonymousQuestionScopeId = anonymousQuestionScopeId,
             includeBuildTools = includeBuildTools,

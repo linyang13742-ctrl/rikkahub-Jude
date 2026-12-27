@@ -25,6 +25,7 @@ import me.rerere.asr.ASRState
 import me.rerere.asr.providers.DashScopeASRController
 import me.rerere.asr.providers.ElevenLabsRealtimeASRController
 import me.rerere.asr.providers.OpenAIRealtimeASRController
+import me.rerere.asr.providers.OpenAICompatibleASRController
 import me.rerere.asr.providers.VolcengineASRController
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
@@ -169,6 +170,10 @@ private class CustomAsrStateImpl(
             is ASRProviderSetting.ElevenLabsRealtime -> {
                 if (provider.apiKey.isBlank()) return null
                 ElevenLabsRealtimeASRController(context, httpClient, provider)
+            }
+            is ASRProviderSetting.OpenAICompatible -> {
+                if (provider.apiKey.isBlank()) return null
+                OpenAICompatibleASRController(context, httpClient, provider)
             }
         }
     }

@@ -42,7 +42,7 @@ internal class MidTurnAutoCompression(
         messages: List<UIMessage>,
         executedTools: List<UIMessagePart.Tool>,
     ): MidTurnCompressionRefresh? {
-        if (compressionUseless || userId == null) return null
+        if (assistant.contextMessageLimitEnabled || compressionUseless || userId == null) return null
         val activeReplyId = messages.lastOrNull { it.role == MessageRole.ASSISTANT }?.id ?: return null
         if (activeReplyId == failedReplyId) return null
         currentCoroutineContext().ensureActive()

@@ -669,8 +669,7 @@ class LocalTools(
         )
     }
 
-    val weatherTool by lazy {
-        Tool(
+    private fun weatherTool(autoApprove: Boolean) = Tool(
             name = LOCAL_WEATHER_TOOL_NAME,
             description = "$LOCAL_WEATHER_TOOL_DESCRIPTION " +
                 "Use this only when the user asks about local weather, temperature, rain, wind, or forecast. " +
@@ -678,7 +677,7 @@ class LocalTools(
             parameters = {
                 InputSchema.Obj(properties = buildJsonObject { })
             },
-            needsApproval = true,
+            needsApproval = !autoApprove,
             execute = {
                 val payload = if (!weatherRepository.hasLocationPermission()) {
                     buildJsonObject {
@@ -700,7 +699,6 @@ class LocalTools(
                 listOf(UIMessagePart.Text(payload.toString()))
             }
         )
-    }
 
     private fun deleteMomentTool(assistantId: Uuid): Tool {
         return Tool(
@@ -911,6 +909,7 @@ class LocalTools(
         options: List<LocalToolOption>,
         usageLockEnabled: Boolean = false,
         voiceCallConfigured: Boolean = false,
+        weatherAutoApprove: Boolean = false,
         momentsPostTarget: MomentsPostTarget? = null,
         anonymousQuestionScopeId: Uuid? = null,
         includeBuildTools: Boolean = false,
@@ -939,7 +938,7 @@ class LocalTools(
             tools.add(usageStatsTool)
         }
         if (options.contains(LocalToolOption.Weather)) {
-            tools.add(weatherTool)
+            tools.add(weatherTool(weatherAutoApprove))
         }
         if (usageLockEnabled) {
             tools.add(usageLockTool)

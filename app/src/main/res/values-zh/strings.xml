@@ -1413,4 +1413,5 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="compression_time_existing_hint">切换只影响后续请求的时间处理，不会自动重写已有摘要。</string>
   <string name="compression_time_assistant_default">新会话时间提醒</string>
   <string name="compression_operation_in_progress">正在处理…</string>
+  <string name="compression_context_auto_switch">自动压缩</string>
 </resources>

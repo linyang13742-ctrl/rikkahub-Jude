@@ -21,6 +21,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -76,6 +77,7 @@ internal fun CompressContextDialog(
     var selectedTimeMode by remember { mutableStateOf(timeMode) }
     var rememberTimeMode by remember { mutableStateOf(assistantDefaultTimeMode == timeMode) }
     var keepRecentMessages by remember { mutableStateOf(autoCompressConfig?.keepRecentMessages?.toString().orEmpty()) }
+    var autoCompress by remember { mutableStateOf(autoCompressConfig?.enabled != false) }
     var triggerTokensK by remember {
         mutableStateOf(autoCompressConfig?.triggerTokens?.takeIf { it > 0 }?.let { (it / 1000).toString() }.orEmpty())
     }
@@ -118,9 +120,9 @@ internal fun CompressContextDialog(
             val targetTokens = autoCompressConfig?.targetTokens ?: 2000
             val keep = requireNotNull(result.keepRecentMessages)
             if (compressNow) {
-                awaitCompressionDialogJob(onConfirm(additionalPrompt, targetTokens, keep, true, result.triggerTokens))
+                awaitCompressionDialogJob(onConfirm(additionalPrompt, targetTokens, keep, autoCompress, result.triggerTokens))
             } else {
-                onSaveConfig(additionalPrompt, targetTokens, keep, true, result.triggerTokens)
+                onSaveConfig(additionalPrompt, targetTokens, keep, autoCompress, result.triggerTokens)
             }
         }
     }
@@ -164,6 +166,14 @@ internal fun CompressContextDialog(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(stringResource(R.string.compression_context_auto_switch))
+                            Switch(checked = autoCompress, onCheckedChange = { autoCompress = it }, enabled = !busy)
+                        }
                     }
                 }
                 if (isLoading) {
