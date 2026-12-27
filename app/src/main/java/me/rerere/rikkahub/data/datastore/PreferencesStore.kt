@@ -107,6 +107,7 @@ class SettingsStore(
 
         // 模型选择
         val ENABLE_WEB_SEARCH = booleanPreferencesKey("enable_web_search")
+        val WEATHER_AUTO_APPROVE = booleanPreferencesKey("weather_auto_approve")
         val FAVORITE_MODELS = stringPreferencesKey("favorite_models")
         val SELECT_MODEL = stringPreferencesKey("chat_model")
         val TITLE_MODEL = stringPreferencesKey("title_model")
@@ -199,6 +200,7 @@ class SettingsStore(
         }
         return Settings(
                 enableWebSearch = preferences[ENABLE_WEB_SEARCH] == true,
+                weatherAutoApprove = preferences[WEATHER_AUTO_APPROVE] == true,
                 sendSessionIdForApiKey = preferences[SEND_SESSION_ID_FOR_API_KEY] ?: false,
                 favoriteModels = preferences[FAVORITE_MODELS]?.let {
                     JsonInstant.decodeFromString(it)
@@ -646,6 +648,7 @@ private fun persistSettings(preferences: MutablePreferences, settings: Settings)
         preferences.writeChatStyleSettings(settings.displaySetting, settings.assistants.withLegacyStickerAccess(settings.stickersEnabled))
 
         preferences[SettingsStore.ENABLE_WEB_SEARCH] = settings.enableWebSearch
+        preferences[SettingsStore.WEATHER_AUTO_APPROVE] = settings.weatherAutoApprove
         preferences[SettingsStore.SEND_SESSION_ID_FOR_API_KEY] = settings.sendSessionIdForApiKey
         preferences[SettingsStore.FAVORITE_MODELS] = JsonInstant.encodeToString(settings.favoriteModels)
         preferences[SettingsStore.SELECT_MODEL] = settings.chatModelId.toString()
