@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.ui.components.ai
 
+import okhttp3.OkHttpClient
+import androidx.compose.material3.Switch
 import android.net.Uri
 import android.text.format.DateFormat
 import android.util.Log
@@ -261,6 +263,7 @@ fun ChatInput(
     var voiceInputMode by remember(conversation.id) { mutableStateOf(false) }
     var showAudioSelfCheckDialog by remember(conversation.id) { mutableStateOf(false) }
     val settingsStore: SettingsStore = koinInject()
+    val httpClient: OkHttpClient = koinInject()
     fun dismissExpand() {
         expand = ExpandState.Collapsed
         showInjectionSheet = false
