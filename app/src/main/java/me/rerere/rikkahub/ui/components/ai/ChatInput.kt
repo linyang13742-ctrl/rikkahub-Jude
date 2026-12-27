@@ -803,6 +803,7 @@ fun ChatInput(
                 onSaveConfig = { additionalPrompt, targetTokens, keepRecentMessages, autoCompress, triggerTokens ->
                     onSaveAutoCompressConfig(AutoCompressConfig(
                         enabled = autoCompress,
+                        autoCompressionEnabled = autoCompress,
                         additionalPrompt = additionalPrompt,
                         targetTokens = targetTokens,
                         keepRecentMessages = keepRecentMessages,

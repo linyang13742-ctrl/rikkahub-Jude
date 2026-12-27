@@ -77,7 +77,7 @@ internal fun CompressContextDialog(
     var selectedTimeMode by remember { mutableStateOf(timeMode) }
     var rememberTimeMode by remember { mutableStateOf(assistantDefaultTimeMode == timeMode) }
     var keepRecentMessages by remember { mutableStateOf(autoCompressConfig?.keepRecentMessages?.toString().orEmpty()) }
-    var autoCompress by remember { mutableStateOf(autoCompressConfig?.enabled != false) }
+    var autoCompress by remember { mutableStateOf(autoCompressConfig?.autoCompressionEnabled != false) }
     var triggerTokensK by remember {
         mutableStateOf(autoCompressConfig?.triggerTokens?.takeIf { it > 0 }?.let { (it / 1000).toString() }.orEmpty())
     }

@@ -339,6 +339,7 @@ class ChatVM(
         return viewModelScope.launch {
             val autoCompressConfig = AutoCompressConfig(
                 enabled = autoCompress,
+                autoCompressionEnabled = autoCompress,
                 additionalPrompt = additionalPrompt,
                 targetTokens = targetTokens,
                 keepRecentMessages = keepRecentMessages,

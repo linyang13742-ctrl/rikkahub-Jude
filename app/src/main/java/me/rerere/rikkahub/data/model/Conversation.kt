@@ -394,6 +394,7 @@ data class Conversation(
 @Serializable
 data class AutoCompressConfig(
     val enabled: Boolean = false,
+    val autoCompressionEnabled: Boolean = true,
     val additionalPrompt: String = "",
     val targetTokens: Int = 2000,
     val keepRecentMessages: Int = 32,
