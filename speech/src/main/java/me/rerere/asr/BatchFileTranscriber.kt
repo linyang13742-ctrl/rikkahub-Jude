@@ -482,7 +482,6 @@ object BatchFileTranscriber {
         }
         return result
     }
-}
 
     private fun transcribeOpenAiCompatible(
         file: File,
@@ -512,3 +511,4 @@ object BatchFileTranscriber {
             return text
         }
     }
+}
