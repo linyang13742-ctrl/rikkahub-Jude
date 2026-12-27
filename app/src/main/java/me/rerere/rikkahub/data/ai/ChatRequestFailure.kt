@@ -12,6 +12,7 @@ import java.net.UnknownHostException
 import javax.net.ssl.SSLException
 
 fun Throwable.chatErrorExplanation(): String {
+    if (this is ChatInputWarningException) return message.orEmpty()
     val causes = causeChain()
     val rateLimitInfo = extractRateLimitFailureInfo()
     val status = causes.filterIsInstance<HttpException>().firstNotNullOfOrNull { it.statusCode }
@@ -79,3 +80,5 @@ private fun Throwable.causeChain(): Sequence<Throwable> = sequence {
         current = current.cause
     }
 }
+
+class ChatInputWarningException(message: String) : Exception(message)

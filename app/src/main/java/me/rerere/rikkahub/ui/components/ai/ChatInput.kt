@@ -591,7 +591,10 @@ fun ChatInput(
                                                             }.getOrNull()
                                                             val text = result?.getOrNull()?.trim().orEmpty()
                                                             if (text.isNotBlank()) {
-                                                                state.setMessageText(text)
+                                                                me.rerere.rikkahub.data.voice.AudioTranscriptCache.putDirect(
+                                                                    context, file.toUri().toString(), text, "asr",
+                                                                )
+                                                                state.addAudios(listOf(file.toUri()))
                                                                 dismissExpand()
                                                                 onSendClick()
                                                             } else {

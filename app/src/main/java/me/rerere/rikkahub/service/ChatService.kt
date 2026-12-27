@@ -1326,7 +1326,11 @@ class ChatService(
                 },
                 suppressContentLogs = requestMode == ChatRequestMode.VoiceCall || requestMessageParts.isNotEmpty(),
                 onInputWarning = { warning ->
-                    addError(warning, conversationId, title = "图片识别")
+                    val warningText = warning.message.orEmpty()
+                    val title = if (warning is me.rerere.rikkahub.data.ai.ChatInputWarningException &&
+                        (warningText.contains("语音") || warningText.contains("音频"))
+                    ) "语音输入" else "图片识别"
+                    addError(warning, conversationId, title = title)
                 },
                 settings = settings,
                 model = requestModel,

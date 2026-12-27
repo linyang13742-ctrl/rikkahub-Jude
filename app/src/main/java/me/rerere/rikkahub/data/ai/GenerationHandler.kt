@@ -925,18 +925,18 @@ class GenerationHandler(
         }
         val providerSupportsAudio = provider is ProviderSetting.Google ||
             (provider is ProviderSetting.OpenAI && !provider.useResponseApi)
-        val canSendDirectAudio = !forceAudioAsText && model.supportsAudioInput() && providerSupportsAudio
+        val canSendDirectAudio = !forceAudioAsText && !settings.voiceMessageAsText && model.supportsAudioInput() && providerSupportsAudio
         val latestUserIndexForAudio = contextMessages.indexOfLast { it.role == MessageRole.USER }
         val hasCurrentTurnAudio = latestUserIndexForAudio >= 0 &&
             contextMessages[latestUserIndexForAudio].parts.any { it is UIMessagePart.Audio }
         val hasCurrentTurnDirectAudio = canSendDirectAudio && hasCurrentTurnAudio
-        if (!forceAudioAsText && !canSendDirectAudio && hasCurrentTurnAudio) {
+        if (!forceAudioAsText && !settings.voiceMessageAsText && !canSendDirectAudio && hasCurrentTurnAudio) {
             val warning = if (!model.supportsAudioInput()) {
                 "当前模型未开启“音频”输入，已自动改发转写文字；如该模型支持听语音，可在模型设置中勾选“音频”。"
             } else {
                 "当前接口暂不支持直接发送原声语音，已自动改发转写文字。"
             }
-            onInputWarning(IllegalStateException(warning))
+            onInputWarning(ChatInputWarningException(warning))
         }
         val audioProjectedMessages = projectHistoricalAndUnsupportedAudio(
             context = context,
