@@ -527,7 +527,7 @@ fun ChatInput(
                                     onClick = {
                                         if (voiceInputMode) {
                                             voiceInputMode = false
-                                        } else if (compressionChatModel?.supportsAudioInput() == true) {
+                                        } else if (settings.voiceMessageAsText || compressionChatModel?.supportsAudioInput() == true) {
                                             focusManager.clearFocus(force = true)
                                             keyboardController?.hide()
                                             voiceInputMode = true
@@ -554,15 +554,58 @@ fun ChatInput(
                             }
                             Box(modifier = Modifier.weight(1f)) {
                                 if (voiceInputMode) {
-                                    VoiceHoldToTalkBar(
-                                        enabled = !loading && state.pendingFileImports == 0,
-                                        onRecorded = { file ->
-                                            state.addAudios(listOf(file.toUri()))
-                                            dismissExpand()
-                                            onSendClick()
-                                        },
-                                        modifier = Modifier.padding(vertical = 2.dp),
-                                    )
+                                    Column(Modifier.padding(vertical = 2.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                text = "语音转文字发送（不发送原声）",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            Switch(
+                                                checked = settings.voiceMessageAsText,
+                                                onCheckedChange = { checked ->
+                                                    importScope.launch {
+                                                        settingsStore.update { it.copy(voiceMessageAsText = checked) }
+                                                    }
+                                                },
+                                            )
+                                        }
+                                        VoiceHoldToTalkBar(
+                                            enabled = !loading && state.pendingFileImports == 0,
+                                            onRecorded = { file ->
+                                                if (settings.voiceMessageAsText) {
+                                                    val provider = settings.getSelectedASRProvider()
+                                                    if (provider == null) {
+                                                        toaster.show("没有配置 ASR 提供商，无法转文字", type = ToastType.Error)
+                                                    } else {
+                                                        importScope.launch {
+                                                            val result = runCatching {
+                                                                me.rerere.asr.BatchFileTranscriber.transcribe(file, provider, httpClient)
+                                                            }.getOrNull()
+                                                            val text = result?.getOrNull()?.trim().orEmpty()
+                                                            if (text.isNotBlank()) {
+                                                                state.setMessageText(text)
+                                                                dismissExpand()
+                                                                onSendClick()
+                                                            } else {
+                                                                val reason = result?.exceptionOrNull()?.message ?: "未知错误"
+                                                                toaster.show("语音转文字失败：$reason", type = ToastType.Error)
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    state.addAudios(listOf(file.toUri()))
+                                                    dismissExpand()
+                                                    onSendClick()
+                                                }
+                                            },
+                                            modifier = Modifier.padding(vertical = 2.dp),
+                                        )
+                                    }
                                 } else {
                                     TextInputRow(
                                         state = state,
@@ -853,9 +896,24 @@ fun ChatInput(
             onDismissRequest = { showAudioSelfCheckDialog = false },
             title = { Text("当前模型未开启音频输入") },
             text = {
-                Text(
-                    "当前窗口使用的是「$modelName」，尚未开启“音频”输入。请先自行确认该模型及当前接口确实支持听音频，再选择开启；如果是纯文字模型，请先切换到全模态模型。"
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "当前窗口使用的是「$modelName」，尚未开启“音频”输入。请先自行确认该模型及当前接口确实支持听音频，再选择开启；如果是纯文字模型，请先切换到全模态模型。"
+                    )
+                    TextButton(
+                        onClick = {
+                            showAudioSelfCheckDialog = false
+                            importScope.launch {
+                                settingsStore.update { it.copy(voiceMessageAsText = true) }
+                            }
+                            focusManager.clearFocus(force = true)
+                            keyboardController?.hide()
+                            voiceInputMode = true
+                        }
+                    ) {
+                        Text("改用「语音转文字发送」")
+                    }
+                }
             },
             dismissButton = {
                 TextButton(onClick = { showAudioSelfCheckDialog = false }) {
