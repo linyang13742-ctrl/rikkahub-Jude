@@ -8,6 +8,7 @@ import android.view.accessibility.AccessibilityManager
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.app.NotificationManagerCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -24,9 +25,14 @@ import me.rerere.common.android.DiagnosticValue
 import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.McpToolLoadingPolicy
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.APP_DATABASE_VERSION
+import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.local.LocalBuildIntegration
+import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.service.compressionDiagnosticSnapshot
+import me.rerere.rikkahub.ui.hooks.readStringPreference
 import me.rerere.rikkahub.utils.CrashHandler
 import org.koin.core.context.GlobalContext
 import java.io.File
@@ -37,6 +43,7 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import kotlin.uuid.Uuid
 
 data class DiagnosticBundleContents(
     val summaryJson: String,
@@ -51,13 +58,43 @@ enum class DiagnosticExportFormat(val extension: String, val mimeType: String) {
 }
 
 object DiagnosticBundleExporter {
+    private suspend fun conversationSnapshot(context: Context): JsonObject? {
+        return try {
+            val id = context.readStringPreference("lastConversationId")?.let { Uuid.parse(it) } ?: return null
+            val koin = GlobalContext.get()
+            // ChatService may register its lifecycle observer on first access.
+            val live = withContext(Dispatchers.Main.immediate) {
+                koin.get<ChatService>().conversationForDiagnostics(id)
+            }
+            // Read archived rows only for this export. Do not expand the live chat session.
+            val conversation = if (live == null || live.hasUnloadedCompressedNodes) {
+                koin.get<ConversationRepository>().getPersistedConversation(id)?.first ?: live
+            } else live
+            conversation?.compressionDiagnosticSnapshot()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Keep the rest of the report available even when conversation data is corrupt.
+            null
+        }
+    }
+
     private suspend fun collectContents(context: Context): DiagnosticBundleContents {
         val appContext = context.applicationContext
         DiagnosticLogStore.initialize(appContext.filesDir)
         DiagnosticLogStore.flushSync()
 
         val settings = GlobalContext.get().get<SettingsStore>().settingsFlowRaw.first()
-        val snapshot = LocalBuildIntegration.diagnosticsSnapshot(appContext)
+        val local = LocalBuildIntegration.diagnosticsSnapshot(appContext)
+        val conversation = conversationSnapshot(appContext)
+        val snapshot = if (conversation == null) local else buildJsonObject {
+            if (local is JsonObject) {
+                local.forEach { (key, value) -> put(key, value) }
+            } else {
+                put("local", local)
+            }
+            put("conversation", conversation)
+        }
         return DiagnosticBundleContents(
             summaryJson = buildSummary(appContext, settings),
             eventsJsonl = DiagnosticLogStore.readEventsJsonl(),
@@ -124,6 +161,9 @@ object DiagnosticBundleExporter {
 
     private fun isError(event: String?, fields: JsonObject): Boolean =
         event == "crash" || event == "provider_failure" ||
+            (event == "heartbeat" && fields.value("handshake_retry_attempted") == "true" &&
+                fields.value("handshake_retry_succeeded") == "false") ||
+            (event == "mcp_polling" && fields.value("silent_pause") == "true") ||
             (event == "minimax_speech" && fields.value("speech_outcome") in speechFailures) ||
             ("status_code" in fields && fields.value("status_code")?.toIntOrNull() !in 200..299) ||
             "exception_types" in fields || "failure_stage" in fields || "voice_error" in fields ||
@@ -201,10 +241,14 @@ object DiagnosticBundleExporter {
             appendLine()
             appendLine("=== 1. SUMMARY (summary.json) ===")
             appendLine(contents.summaryJson)
+            val snapshot = runCatching { Json.parseToJsonElement(contents.diagnosticsSnapshotJson) as? JsonObject }.getOrNull()
+            snapshot?.get("mcpPolling")?.let { appendLine("MCP polling: $it") }
+            snapshot?.get("heartbeatSchedules")?.let { appendLine("Heartbeat schedules: $it") }
             appendLine("=== 2. DIAGNOSTICS SNAPSHOT (diagnostics_snapshot.json) ===")
             appendLine(contents.diagnosticsSnapshotJson)
             appendLine("=== 3. RECENT CRASHES (crashes.txt) ===")
             appendLine(contents.crashesText.ifEmpty { "(none)" })
+            generationTimingReport(contents.eventsJsonl)?.let { appendLine(it) }
             if (olderErrors.isNotEmpty()) {
                 appendLine("=== 4. OLDER ERRORS ===")
                 // Keep overflow in separate groups so an error burst cannot hide its first cause.
@@ -227,6 +271,7 @@ object DiagnosticBundleExporter {
             zip.writeEntry("events.jsonl", contents.eventsJsonl)
             zip.writeEntry("diagnostics_snapshot.json", contents.diagnosticsSnapshotJson)
             zip.writeEntry("crashes.txt", contents.crashesText)
+            generationTimingReport(contents.eventsJsonl)?.let { zip.writeEntry("generation_timing.txt", it) }
         }
     }
 
@@ -267,19 +312,26 @@ object DiagnosticBundleExporter {
             manufacturer = Build.MANUFACTURER.orEmpty(),
             model = Build.MODEL.orEmpty(),
             roomVersion = APP_DATABASE_VERSION,
-            configSummary = buildJsonObject {
-                put("assistant_count", settings.assistants.size)
-                put("provider_count", settings.providers.size)
-                put("mcp_server_count", settings.mcpServers.size)
-                put("search_service_count", settings.searchServices.size)
-                put("asr_provider_count", settings.asrProviders.size)
-                put("tts_provider_count", settings.ttsProviders.size)
-                put("compression_api_enabled", settings.compressOpenAIConfig.enabled)
-                put("ocr_api_enabled", settings.ocrOpenAIConfig.enabled)
-                put("image_generation_api_enabled", settings.imageGenerationOpenAIConfig.enabled)
-            },
+            configSummary = configurationSummary(settings),
             permissions = buildPermissionSummary(context),
         )
+
+    internal fun configurationSummary(settings: Settings): JsonObject = buildJsonObject {
+        put("assistant_count", settings.assistants.size)
+        put("provider_count", settings.providers.size)
+        put("mcp_server_count", settings.mcpServers.size)
+        put("mcp_tool_loading_policy", when (settings.mcpToolLoadingPolicy) {
+            McpToolLoadingPolicy.ALWAYS_ON_DEMAND -> "always_on_demand"
+            McpToolLoadingPolicy.ALWAYS_FULL -> "always_full"
+            McpToolLoadingPolicy.AUTO -> "auto"
+        })
+        put("search_service_count", settings.searchServices.size)
+        put("asr_provider_count", settings.asrProviders.size)
+        put("tts_provider_count", settings.ttsProviders.size)
+        put("compression_api_enabled", settings.compressOpenAIConfig.enabled)
+        put("ocr_api_enabled", settings.ocrOpenAIConfig.enabled)
+        put("image_generation_api_enabled", settings.imageGenerationOpenAIConfig.enabled)
+    }
 
     private fun buildPermissionSummary(context: Context): JsonObject {
         val exactAlarmAllowed = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
@@ -288,6 +340,8 @@ object DiagnosticBundleExporter {
         return buildJsonObject {
             put("notifications_enabled", NotificationManagerCompat.from(context).areNotificationsEnabled())
             put("exact_alarms_allowed", exactAlarmAllowed)
+            put("ignoring_battery_optimizations",
+                context.getSystemService(android.os.PowerManager::class.java)?.isIgnoringBatteryOptimizations(context.packageName) == true)
             put(
                 "accessibility_enabled",
                 accessibilityManager?.isEnabled == true && isAppAccessibilityServiceEnabled(context),

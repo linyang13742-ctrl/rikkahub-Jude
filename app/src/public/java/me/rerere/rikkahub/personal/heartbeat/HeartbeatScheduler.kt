@@ -87,23 +87,12 @@ object HeartbeatScheduler {
         val lastUserMessageAt = store.lastUserMessageAt()
         val existingRegularTriggerAt = store.readRegularTriggerAt()
         val now = System.currentTimeMillis()
-        val desireState = store.readDesireState().advance(now)
         val retryAtMillis = store.readDiagnostics().nextRetryAtMillis
-        store.recordDesireState(desireState)
         store.close()
         val autonomousWakeAt = HeartbeatScheduleStore(context)
             .nextWakeAtMillis(assistantId)
-        val delayMinutes = config.nightIntervalMinutes(cycle, goodNightActive)?.toLong() ?: run {
-            val baseDelayMinutes = desireState.nextWakeMinutes(
-                minimum = config.minIntervalMinutes,
-                maximum = config.maxIntervalMinutes,
-            )
-            HeartbeatScheduleTiming.jitteredDelayMinutes(
-                baseMinutes = baseDelayMinutes,
-                minimumMinutes = config.minIntervalMinutes,
-                maximumMinutes = config.maxIntervalMinutes,
-            )
-        }
+        val delayMinutes = config.nightIntervalMinutes(cycle, goodNightActive)?.toLong()
+            ?: (config.minIntervalMinutes..config.maxIntervalMinutes).random().toLong()
         val preserveUserPlan = intervalAnchorAtMillis != null && lastUserMessageAt > intervalAnchorAtMillis
         val regularTriggerAt = retainedRegularTrigger(
             existingRegularTriggerAt, now, preserveRegularPlan || preserveUserPlan, autonomousRun,
@@ -340,7 +329,10 @@ object HeartbeatScheduler {
             triggerSource = source,
         )
         try {
-            context.startForegroundService(intent)
+            HeartbeatWakeLock.acquireForHandoff(context).dispatch { token ->
+                intent.putExtra(HeartbeatForegroundService.EXTRA_WAKE_TOKEN, token)
+                context.startForegroundService(intent) != null
+            }
         } catch (error: Exception) {
             val detail = error.toHeartbeatDiagnosticDetail(stage = "startForegroundService")
             store.recordRunStatus(

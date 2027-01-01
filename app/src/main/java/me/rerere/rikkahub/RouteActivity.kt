@@ -47,6 +47,12 @@ import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
 import androidx.navigation3.runtime.NavKey
+import androidx.activity.viewModels
+import androidx.compose.animation.core.tween
+import me.rerere.rikkahub.ui.pages.assistant.detail.LocalPromptDrafts
+import me.rerere.rikkahub.ui.pages.assistant.detail.PromptDrafts
+import me.rerere.rikkahub.ui.pages.setting.SettingsLookup
+import me.rerere.rikkahub.ui.components.ui.FeatureUpdateGuideDialog
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
@@ -144,6 +150,7 @@ import me.rerere.rikkahub.ui.theme.LocalDarkMode
 import me.rerere.rikkahub.ui.theme.RikkahubTheme
 import androidx.compose.ui.graphics.Color
 import me.rerere.rikkahub.utils.CrashHandler
+import me.rerere.rikkahub.utils.NotificationUtil
 import me.rerere.usagetracker.UsageTrackerPage
 import okhttp3.OkHttpClient
 import org.koin.android.ext.android.inject
@@ -160,6 +167,16 @@ const val EXTRA_MOMENTS_SCOPE_ID = "momentsScopeId"
 private const val STATE_MOMENTS_CONVERSATION_ID = "momentsRouteConversationId"
 private const val STATE_HEARTBEAT_CALL_ID = "heartbeatCallId"
 
+private const val STATE_MCP_REPLY = "mcpReplyConversationId"
+
+private fun Intent.mcpReplyConversationId(): Uuid? {
+    val uri = data ?: return null
+    if (uri.scheme != "rikkahub" || uri.host != "mcp-task-reply") return null
+    val segments = uri.pathSegments
+    if (segments.size != 2 || segments.first() != "open") return null
+    return Uuid.parseOrNull(segments.last())
+}
+
 private fun Intent.momentsNotificationRoute(): MomentsNotificationRoute? {
     if (!getBooleanExtra(EXTRA_OPEN_MOMENTS, false)) return null
     return MomentsNotificationRoute.parse(
@@ -174,8 +191,10 @@ class RouteActivity : ComponentActivity() {
     private val settingsStore by inject<SettingsStore>()
     private val chatService by inject<ChatService>()
     private var navStack: MutableList<NavKey>? = null
+    private var pendingMcpReply by mutableStateOf<Uuid?>(null)
     private var pendingMomentsRoute by mutableStateOf<MomentsNotificationRoute?>(null)
     private var heartbeatAnswerId by mutableStateOf<String?>(null)
+    private val promptDrafts by viewModels<PromptDrafts>()
 
     // Volume key listener registry — last registered handler wins
     internal val volumeKeyListeners = mutableListOf<(isVolumeUp: Boolean) -> Boolean>()
@@ -204,6 +223,11 @@ class RouteActivity : ComponentActivity() {
             startActivity(Intent(this, SafeModeActivity::class.java))
             finish()
             return
+        }
+        pendingMcpReply = if (savedInstanceState == null) {
+            intent?.mcpReplyConversationId()
+        } else {
+            savedInstanceState.getString(STATE_MCP_REPLY)?.let(Uuid::parseOrNull)
         }
         pendingMomentsRoute = if (savedInstanceState == null) {
             intent?.momentsNotificationRoute()
@@ -269,6 +293,7 @@ class RouteActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putString(STATE_HEARTBEAT_CALL_ID, heartbeatAnswerId)
+        outState.putString(STATE_MCP_REPLY, pendingMcpReply?.toString())
         pendingMomentsRoute?.let {
             outState.putString(STATE_MOMENTS_CONVERSATION_ID, it.conversationId.toString())
             outState.putString(EXTRA_MOMENTS_SCOPE_ID, it.scopeId?.toString())
@@ -318,8 +343,14 @@ class RouteActivity : ComponentActivity() {
             navStack?.add(Screen.SettingModels)
             intent.removeExtra(EXTRA_OPEN_MODEL_SETTINGS)
         }
+        intent.mcpReplyConversationId()?.let {
+            pendingMomentsRoute = null
+            pendingMcpReply = it
+            return
+        }
         val momentsRoute = intent.momentsNotificationRoute()
         if (momentsRoute != null) {
+            pendingMcpReply = null
             pendingMomentsRoute = momentsRoute
         } else {
             intent.getStringExtra("conversationId")?.let(Uuid::parseOrNull)?.let {
@@ -351,7 +382,7 @@ class RouteActivity : ComponentActivity() {
         val startupNotice by AppStartupNoticeRegistry.notice.collectAsStateWithLifecycle()
 
         val startScreen = remember {
-            val notificationConversationId = intent?.data?.takeIf {
+            val notificationConversationId = pendingMcpReply ?: intent?.data?.takeIf {
                 it.scheme == "rikkahub" && it.host in setOf("heartbeat-call", "heartbeat-message") &&
                     it.pathSegments.firstOrNull() == "open"
             }?.let { intent?.getStringExtra("conversationId") }?.let(Uuid::parseOrNull)
@@ -383,6 +414,19 @@ class RouteActivity : ComponentActivity() {
             }
         }
 
+        val mcpReply = pendingMcpReply
+        LaunchedEffect(backStack, mcpReply) {
+            val id = mcpReply ?: return@LaunchedEffect
+            val existing = backStack.indexOfLast { (it as? Screen.Chat)?.id == id.toString() }
+            if (existing < 0) {
+                backStack.add(Screen.Chat(id.toString()))
+            } else {
+                repeat(backStack.lastIndex - existing) { backStack.removeLastOrNull() }
+            }
+            pendingMcpReply = null
+            NotificationUtil.cancelMcpTaskReply(this@RouteActivity, id)
+        }
+
         val momentsRoute = pendingMomentsRoute
         LaunchedEffect(backStack, momentsRoute) {
             momentsRoute?.navigate(backStack)
@@ -399,10 +443,17 @@ class RouteActivity : ComponentActivity() {
             }
         }
 
+        val normalLaunch = remember {
+            intent.action == Intent.ACTION_MAIN && intent.data == null &&
+                !intent.hasExtra(EXTRA_OPEN_MOMENTS) && !intent.hasExtra(EXTRA_ANSWER_HEARTBEAT_CALL) &&
+                !intent.hasExtra("conversationId") && !intent.hasExtra(EXTRA_OPEN_MODEL_SETTINGS) &&
+                !intent.hasExtra(EXTRA_OPEN_USAGE_TRACKER)
+        }
         ShareHandler(backStack)
 
         SharedTransitionLayout {
             CompositionLocalProvider(
+                LocalPromptDrafts provides promptDrafts,
                 LocalNavController provides Navigator(backStack),
                 LocalSharedTransitionScope provides this,
                 LocalSettings provides settings,
@@ -441,17 +492,17 @@ class RouteActivity : ComponentActivity() {
                         transitionSpec = {
                             if (backStack.size == 1) fadeIn() togetherWith fadeOut()
                             else {
-                                slideInHorizontally { it } togetherWith
-                                    slideOutHorizontally { -it / 2 } + scaleOut(targetScale = 0.7f) + fadeOut()
+                                slideInHorizontally(tween(280)) { it / 5 } + fadeIn(tween(200)) togetherWith
+                                    slideOutHorizontally(tween(280)) { -it / 8 } + fadeOut(tween(200))
                             }
                         },
                         popTransitionSpec = {
-                            slideInHorizontally { -it / 2 } + scaleIn(initialScale = 0.7f) + fadeIn() togetherWith
-                                slideOutHorizontally { it }
+                            slideInHorizontally(tween(280)) { -it / 8 } + fadeIn(tween(200)) togetherWith
+                                slideOutHorizontally(tween(280)) { it / 5 } + fadeOut(tween(200))
                         },
                         predictivePopTransitionSpec = {
-                            slideInHorizontally { -it / 2 } + scaleIn(initialScale = 0.7f) + fadeIn() togetherWith
-                                slideOutHorizontally { it }
+                            slideInHorizontally(tween(280)) { -it / 8 } + fadeIn(tween(200)) togetherWith
+                                slideOutHorizontally(tween(280)) { it / 5 } + fadeOut(tween(200))
                         },
                         entryProvider = entryProvider {
                             entry<Screen.Chat>(
@@ -543,6 +594,10 @@ class RouteActivity : ComponentActivity() {
                             entry<Screen.Setting> {
                                 SettingPage()
                             }
+
+                            entry<Screen.SettingsLookup> { SettingsLookup() }
+                            entry<Screen.LookupModel> { SettingModelPage(initialItem = it.index) }
+                            entry<Screen.LookupSpeech> { SettingSpeechPage(initialTab = it.tab) }
 
                             entry<Screen.Backup> {
                                 BackupPage()
@@ -734,6 +789,15 @@ class RouteActivity : ComponentActivity() {
                             modifier = Modifier.align(Alignment.TopCenter),
                         )
                     }
+                    if (normalLaunch && currentHeartbeatInvite == null && pendingMomentsRoute == null &&
+                        requestedAnswer == null && !settings.init && migrationState !is MigrationState.Migrating &&
+                        backStack.size == 1 && backStack.lastOrNull() is Screen.Chat
+                    ) {
+                        FeatureUpdateGuideDialog {
+                            backStack.add(Screen.Setting)
+                            backStack.add(Screen.SettingsLookup)
+                        }
+                    }
                     AnimatedVisibility(
                         visible = migrationState is MigrationState.Migrating,
                         enter = fadeIn(),
@@ -860,6 +924,15 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object Setting : Screen
+
+    @Serializable
+    data object SettingsLookup : Screen
+
+    @Serializable
+    data class LookupModel(val index: Int) : Screen
+
+    @Serializable
+    data class LookupSpeech(val tab: Int) : Screen
 
     @Serializable
     data object Backup : Screen

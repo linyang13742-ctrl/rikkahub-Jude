@@ -23,6 +23,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.util.encodeHistoricalImageThumbnail
@@ -38,6 +39,92 @@ import java.security.MessageDigest
 import java.util.Collections
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.uuid.Uuid
+
+private fun projectionKey(conversationId: Uuid, slot: HistoricalImageSlotKey): String {
+    val identity = "$conversationId:${slot.messageId}:${slot.partIndex}:${slot.url}"
+    return MessageDigest.getInstance("SHA-256").digest(identity.toByteArray()).toHexString()
+}
+
+internal class HistoricalImageProjectionLocks(directory: File) {
+    private val decisions = LruCache(
+        capacity = 512,
+        store = SingleFileCacheStore(
+            file = directory.resolve("historical_image_projection_locks_v1.json"),
+            keySerializer = String.serializer(),
+            valueSerializer = LockedHistoricalImageOutcome.serializer(),
+        ),
+        deleteOnEvict = true,
+        preloadFromStore = true,
+    )
+
+    fun get(conversationId: Uuid, slot: HistoricalImageSlotKey) = decisions.get(projectionKey(conversationId, slot))
+
+    // Two in-flight requests can have read the same miss before either projects its history.
+    @Synchronized
+    fun lock(
+        conversationId: Uuid,
+        newlyLocked: Map<HistoricalImageSlotKey, LockedHistoricalImageOutcome>,
+    ): Map<HistoricalImageSlotKey, LockedHistoricalImageOutcome> = buildMap {
+        for ((slot, decision) in newlyLocked) {
+            val key = projectionKey(conversationId, slot)
+            val existing = decisions.get(key)
+            if (existing == null) decisions.put(key, decision)
+            else if (existing != decision) put(slot, existing)
+        }
+    }
+}
+
+// Archive misses are stable across restarts, but must never omit the image for a different
+// model or branch. Batch snapshots so a long imported history writes only once.
+internal class HistoricalImageArchive(directory: File) {
+    private val snapshots = LruCache(
+        capacity = 1,
+        store = SingleFileCacheStore(
+            file = directory.resolve("historical_image_archive_locks_v1.json"),
+            keySerializer = String.serializer(),
+            valueSerializer = MapSerializer(String.serializer(), LockedHistoricalImageOutcome.serializer()),
+        ),
+    )
+
+    @Synchronized
+    fun resolve(
+        conversationId: Uuid,
+        slots: List<HistoricalImageSlotKey>,
+        initial: (HistoricalImageSlotKey) -> LockedHistoricalImageOutcome,
+    ): Map<HistoricalImageSlotKey, LockedHistoricalImageOutcome> {
+        val saved = snapshots.get("slots").orEmpty()
+        val updated = saved.toMutableMap()
+        val result = slots.associateWith { slot ->
+            val key = projectionKey(conversationId, slot)
+            val value = updated.remove(key) ?: initial(slot)
+            updated[key] = value
+            value
+        }
+        while (updated.size > 512) updated.remove(updated.keys.first())
+        if (updated != saved) snapshots.put("slots", updated)
+        return result
+    }
+}
+
+internal fun prepareHistoricalImagePreview(
+    key: String,
+    transcript: String?,
+    needsThumbnail: Boolean,
+    cachedThumbnail: String?,
+    encodeThumbnail: () -> String?,
+    isCurrent: () -> Boolean,
+    cacheThumbnail: (String) -> Unit,
+): HistoricalImagePreview? {
+    // The warm worker uses an empty string to throttle failures. Retry before making a lasting decision.
+    val cached = cachedThumbnail?.takeIf { it.isNotEmpty() }
+    val thumbnail = cached ?: if (needsThumbnail) encodeThumbnail()?.takeIf { it.isNotEmpty() } else null
+    if (!isCurrent()) return null
+    if (cached == null && thumbnail != null) cacheThumbnail(thumbnail)
+    return HistoricalImagePreview(transcript, thumbnail, key)
+}
+
+internal fun historicalThumbnailCacheKey(key: String, compact: Boolean) = if (compact) "compact_v1:$key" else key
 
 internal object HistoricalImageOcr : KoinComponent {
     private const val TAG = "HistoricalImageOcr"
@@ -48,7 +135,7 @@ internal object HistoricalImageOcr : KoinComponent {
     private const val PREVIEW_CACHE_CAPACITY = 96
     private const val RESULT_CACHE_MS = 3L * 24 * 60 * 60 * 1_000
     private const val FAILURE_CACHE_MS = 5L * 60 * 1_000
-    private const val MAX_WARM_CACHE_WAIT_MS = 500L
+    private const val MAX_WARM_CACHE_WAIT_MS = 1_500L
     private val warmCoordinatorLock = Any()
     private var warmCoordinatorInstance: HistoricalImageWarmCoordinator? = null
     private val ocrExtensions = setOf("png", "jpg", "jpeg")
@@ -85,6 +172,8 @@ internal object HistoricalImageOcr : KoinComponent {
         caches ?: ImageCaches(context.cacheDir).also { caches = it }
 
     private class ImageCaches(directory: File) {
+        val locks = HistoricalImageProjectionLocks(directory)
+        val archive by lazy { HistoricalImageArchive(directory) }
         val recognized = LruCache(
             capacity = OCR_CACHE_CAPACITY,
             store = SingleFileCacheStore(
@@ -115,58 +204,152 @@ internal object HistoricalImageOcr : KoinComponent {
             deleteOnEvict = true,
             preloadFromStore = true,
         )
-        val mayHaveUnindexedPreviews = recognized.size() != 0 ||
-            thumbnailDirectory.list()?.any { it.endsWith(".json") } == true
+    }
+
+    // Looking up an old photo must never trigger recognition or a network request.
+    internal fun cachedTranscript(context: Context, url: String): String? {
+        val file = resolveAttachment(context, url) ?: return null
+        val cache = caches(context.applicationContext)
+        val key = cache.keys.get(file.version.cacheKey) ?: return null
+        return cache.recognized.get(key)?.takeIf { it.expiresAt > System.currentTimeMillis() }
+            ?.transcript?.takeIf { it.isNotBlank() }
     }
 
     internal data class Projection(
         val previews: Map<String, HistoricalImagePreview> = emptyMap(),
         val pending: List<HistoricalImageCandidate> = emptyList(),
+        val lockedOutcomes: Map<HistoricalImageSlotKey, LockedHistoricalImageOutcome> = emptyMap(),
+        val lockedThumbnails: Map<String, String> = emptyMap(),
+        val warmWaitTimedOut: Boolean = false,
     )
 
-    suspend fun prepare(context: Context, messages: List<UIMessage>, protectReferencedImages: Boolean): Projection {
-        val candidates = historicalImageCandidates(messages, protectReferencedImages)
-        if (candidates.isEmpty()) return Projection()
-        awaitRecentWarmCache()
-        val projectableUrls = historicalImageProjectionUrls(messages)
+    suspend fun prepare(
+        context: Context,
+        conversationId: Uuid,
+        messages: List<UIMessage>,
+        protectReferencedImages: Boolean,
+        compactVisionHistory: Boolean = false,
+        preserveImageGenerationCalls: Boolean = false,
+    ): Projection = withContext(Dispatchers.IO) {
+        val slots = messages.historicalImageSlots(preserveImageGenerationCalls = preserveImageGenerationCalls)
+        if (slots.isEmpty()) {
+            return@withContext Projection(pending = historicalImageCandidates(
+                messages, protectReferencedImages,
+                compactVisionHistory = compactVisionHistory,
+                preserveImageGenerationCalls = preserveImageGenerationCalls,
+            ))
+        }
+        val recent = if (compactVisionHistory) slots.recentVisionSlots() else null
         val appContext = context.applicationContext
-        return withContext(Dispatchers.IO) {
-            val caches = caches(appContext)
-            val previews = mutableMapOf<String, HistoricalImagePreview>()
-            val missing = mutableListOf<HistoricalImageCandidate>()
-            for (candidate in candidates) {
-                if (candidate.url !in projectableUrls) {
-                    missing += candidate
-                    continue
-                }
-                val image = resolveAttachment(appContext, candidate.url) ?: continue
-                val identity = image.version.cacheKey
-                val storedKey = caches.keys.get(identity)
-                if (storedKey == null && !caches.mayHaveUnindexedPreviews && !candidate.needsThumbnail) {
-                    missing += candidate
-                    continue
-                }
-                val key = keyFor(appContext, candidate, image, storedKey) ?: continue
-                val shouldRecognize = image.shouldRecognize(candidate)
-                val ocr = if (shouldRecognize) {
-                    caches.recognized.get(key)?.takeIf { it.expiresAt > System.currentTimeMillis() }
-                } else null
-                val needsThumbnail = candidate.needsThumbnail || ocr?.transcript.isNullOrBlank()
-                val thumbnail = if (needsThumbnail) {
-                    caches.thumbnails.get(key) ?: runCatching { encodeHistoricalImageThumbnail(image.file) }
-                        .getOrNull()
-                        ?.also { caches.thumbnails.put(key, it, RESULT_CACHE_MS) }
-                } else null
-                if (storedKey == null && thumbnail != null) caches.keys.put(identity, key)
-                if (storedKey == null || (shouldRecognize && ocr == null) || (needsThumbnail && thumbnail == null)) {
-                    missing += candidate
-                }
-                if (resolveAttachment(appContext, candidate.url)?.version == image.version) {
-                    previews[candidate.url] = HistoricalImagePreview(ocr?.transcript, thumbnail)
+        val caches = caches(appContext)
+        val locked = mutableMapOf<HistoricalImageSlotKey, LockedHistoricalImageOutcome>()
+        val thumbnails = mutableMapOf<String, String>()
+        val unlockedUrls = mutableSetOf<String>()
+        val archived = mutableListOf<HistoricalImageSlotKey>()
+        for (slot in slots) {
+            if (recent != null && slot.position !in recent) {
+                if (slot.useOcr) archived += slot.key
+                continue
+            }
+            val decision = caches.locks.get(conversationId, slot.key)
+            if (decision == null) {
+                if (slot.key.url.startsWith("file://")) unlockedUrls += slot.key.url
+                continue
+            }
+            locked[slot.key] = decision
+            if (decision is LockedHistoricalImageOutcome.Thumbnail && decision.contentKey !in thumbnails) {
+                lockedThumbnail(appContext, caches, slot.key.url, decision.contentKey, compactVisionHistory)?.let {
+                    thumbnails[decision.contentKey] = it
                 }
             }
-            Projection(previews, missing)
         }
+        if (archived.isNotEmpty()) {
+            locked.putAll(caches.archive.resolve(conversationId, archived) { slot ->
+                caches.locks.get(conversationId, slot)
+                    ?: cachedTranscript(appContext, slot.url)?.let { LockedHistoricalImageOutcome.Ocr(it) }
+                    ?: LockedHistoricalImageOutcome.Omitted
+            })
+        }
+        val timedOut = unlockedUrls.isNotEmpty() && !awaitRecentWarmCache()
+        val candidates = historicalImageCandidates(
+            messages, protectReferencedImages, locked.keys, unlockedUrls,
+            compactVisionHistory, preserveImageGenerationCalls,
+        )
+        val supplementUrl = messages.historicalImageSupplementUrl(protectReferencedImages)
+        val previews = mutableMapOf<String, HistoricalImagePreview>()
+        val missing = mutableListOf<HistoricalImageCandidate>()
+        for (candidate in candidates) {
+            if (compactVisionHistory && candidate.url == supplementUrl && candidate.url !in unlockedUrls &&
+                slots.any { slot ->
+                    val decision = locked[slot.key] as? LockedHistoricalImageOutcome.Thumbnail
+                    slot.position in recent.orEmpty() && slot.key.url == candidate.url &&
+                        decision != null && decision.contentKey in thumbnails
+                }
+            ) continue
+            if (candidate.url !in unlockedUrls && candidate.url != supplementUrl) {
+                missing += candidate
+                continue
+            }
+            val image = resolveAttachment(appContext, candidate.url) ?: continue
+            val identity = image.version.cacheKey
+            val storedKey = caches.keys.get(identity)
+            val key = keyFor(appContext, candidate, image, storedKey) ?: continue
+            val shouldRecognize = image.shouldRecognize(candidate)
+            val ocr = if (shouldRecognize) {
+                caches.recognized.get(key)?.takeIf { it.expiresAt > System.currentTimeMillis() }
+            } else null
+            val needsThumbnail = candidate.needsThumbnail || ocr?.transcript.isNullOrBlank()
+            val cacheKey = historicalThumbnailCacheKey(key, compactVisionHistory)
+            val preview = prepareHistoricalImagePreview(
+                key = key,
+                transcript = ocr?.transcript,
+                needsThumbnail = needsThumbnail,
+                cachedThumbnail = if (needsThumbnail) caches.thumbnails.get(cacheKey) else null,
+                encodeThumbnail = { runCatching { encodeHistoricalImageThumbnail(image.file, compactVisionHistory) }.getOrNull() },
+                isCurrent = { resolveAttachment(appContext, candidate.url)?.version == image.version },
+                cacheThumbnail = { caches.thumbnails.put(cacheKey, it, RESULT_CACHE_MS) },
+            ) ?: continue
+            if (storedKey == null) caches.keys.put(identity, key)
+            if ((shouldRecognize && ocr == null) || (needsThumbnail && preview.thumbnailBase64 == null)) missing += candidate
+            previews[candidate.url] = preview
+            // A continuation may supply a new preview for the same URL after OCR completes.
+            preview.thumbnailBase64?.let { thumbnails[key] = it }
+        }
+        Projection(previews, missing, locked, thumbnails, timedOut)
+    }
+
+    private fun lockedThumbnail(context: Context, caches: ImageCaches, url: String, key: String, compact: Boolean): String? {
+        val cacheKey = historicalThumbnailCacheKey(key, compact)
+        caches.thumbnails.get(cacheKey)?.takeIf { it.isNotEmpty() }?.let { return it }
+        val image = resolveAttachment(context, url) ?: return null
+        // A restored file at the same path must never populate another image's content key.
+        val candidate = HistoricalImageCandidate(url, useOcr = false, needsThumbnail = true)
+        if (keyFor(context, candidate, image, caches.keys.get(image.version.cacheKey)) != key) return null
+        val encoded = runCatching { encodeHistoricalImageThumbnail(image.file, compact) }.getOrNull() ?: return null
+        if (resolveAttachment(context, url)?.version != image.version) return null
+        caches.thumbnails.put(cacheKey, encoded, RESULT_CACHE_MS)
+        return encoded
+    }
+
+    suspend fun lockProjections(
+        context: Context,
+        conversationId: Uuid,
+        newlyLocked: Map<HistoricalImageSlotKey, LockedHistoricalImageOutcome>,
+        compactVisionHistory: Boolean = false,
+    ): Projection? = withContext(Dispatchers.IO) {
+        val appContext = context.applicationContext
+        val caches = caches(appContext)
+        val conflicts = caches.locks.lock(conversationId, newlyLocked)
+        if (conflicts.isEmpty()) return@withContext null
+        val thumbnails = mutableMapOf<String, String>()
+        for ((slot, winner) in conflicts) {
+            if (winner is LockedHistoricalImageOutcome.Thumbnail) {
+                lockedThumbnail(appContext, caches, slot.url, winner.contentKey, compactVisionHistory)?.let {
+                    thumbnails[winner.contentKey] = it
+                }
+            }
+        }
+        Projection(lockedOutcomes = conflicts, lockedThumbnails = thumbnails)
     }
 
     fun warm(context: Context, candidates: List<HistoricalImageCandidate>) {
@@ -174,10 +357,9 @@ internal object HistoricalImageOcr : KoinComponent {
         warmCoordinator(context.applicationContext).enqueue(candidates)
     }
 
-    private suspend fun awaitRecentWarmCache() {
+    private suspend fun awaitRecentWarmCache(): Boolean =
         synchronized(warmCoordinatorLock) { warmCoordinatorInstance }
-            ?.awaitRecentCache(MAX_WARM_CACHE_WAIT_MS)
-    }
+            ?.awaitRecentCache(MAX_WARM_CACHE_WAIT_MS) ?: true
 
     private fun warmCoordinator(context: Context): HistoricalImageWarmCoordinator = synchronized(warmCoordinatorLock) {
         warmCoordinatorInstance ?: HistoricalImageWarmCoordinator(
@@ -198,15 +380,16 @@ internal object HistoricalImageOcr : KoinComponent {
         val key = keyFor(context, candidate, image, storedKey) ?: return
         val storedOcr = caches.recognized.get(key)?.takeIf { it.expiresAt > System.currentTimeMillis() }
         val ocr = storedOcr ?: if (image.shouldRecognize(candidate)) recognizeForCache(image.file) else null
-        val storedThumbnail = caches.thumbnails.get(key)
+        val cacheKey = historicalThumbnailCacheKey(key, candidate.compact)
+        val storedThumbnail = caches.thumbnails.get(cacheKey)
         val thumbnail = storedThumbnail ?: if (candidate.needsThumbnail || ocr?.transcript.isNullOrBlank()) {
-            runCatching { encodeHistoricalImageThumbnail(image.file) }.getOrNull().orEmpty()
+            runCatching { encodeHistoricalImageThumbnail(image.file, candidate.compact) }.getOrNull().orEmpty()
         } else null
         if (resolveAttachment(context, candidate.url)?.version != image.version) return
         val now = System.currentTimeMillis()
         if (storedOcr == null && ocr != null) caches.recognized.put(key, ocr, ocr.expiresAt - now)
         val thumbnailTtl = if (thumbnail == "") FAILURE_CACHE_MS else RESULT_CACHE_MS
-        if (storedThumbnail == null && thumbnail != null) caches.thumbnails.put(key, thumbnail, thumbnailTtl)
+        if (storedThumbnail == null && thumbnail != null) caches.thumbnails.put(cacheKey, thumbnail, thumbnailTtl)
         if (storedKey == null) caches.keys.put(identity, key)
     }
 

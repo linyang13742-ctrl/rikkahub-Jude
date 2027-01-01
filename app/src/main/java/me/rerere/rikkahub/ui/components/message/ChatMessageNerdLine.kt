@@ -39,18 +39,19 @@ import java.time.Duration
 fun ChatMessageNerdLine(
     message: UIMessage,
     modifier: Modifier = Modifier,
-    color: Color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f),
+    color: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     showTokenUsage: Boolean = LocalSettings.current.displaySetting.showTokenUsage,
     showGenerationSpeed: Boolean = true,
 ) {
     if (!showTokenUsage || message.role != MessageRole.ASSISTANT) return
 
-    ProvideTextStyle(MaterialTheme.typography.labelSmall.copy(color = color)) {
+    ProvideTextStyle(MaterialTheme.typography.labelMedium.copy(color = color)) {
         CompositionLocalProvider(LocalContentColor provides color) {
             FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
                 itemVerticalAlignment = Alignment.CenterVertically,
-                modifier = modifier.padding(horizontal = 4.dp),
+                modifier = modifier.padding(horizontal = 6.dp, vertical = 2.dp),
             ) {
                 val usage = message.usage
                 if (usage != null) {
@@ -94,8 +95,8 @@ fun ChatMessageNerdLine(
                 if (finishedAt != null) {
                     val durationMillis = Duration.between(message.createdAt.toJavaLocalDateTime(), finishedAt.toJavaLocalDateTime()).toMillis().coerceAtLeast(0)
                     val seconds = (durationMillis / 1000f).toFixed(1)
-                    if (showGenerationSpeed && usage != null && durationMillis > 0) {
-                        val tps = usage.completionTokens.toFloat() / durationMillis * 1000
+                    val tps = message.outputTiming?.tokensPerSecond()?.toFloat()
+                    if (showGenerationSpeed && tps != null) {
                         StatsItem(
                             icon = {
                                 Icon(

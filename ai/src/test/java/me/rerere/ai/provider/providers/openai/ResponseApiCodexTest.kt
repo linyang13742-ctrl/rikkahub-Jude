@@ -1,6 +1,8 @@
 package me.rerere.ai.provider.providers.openai
 
+import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
@@ -18,6 +20,7 @@ import me.rerere.ai.provider.CustomHeader
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.OpenAIAuthType
+import me.rerere.ai.provider.OpenAICodexCredentials
 import me.rerere.ai.provider.OPENAI_CODEX_BASE_URL
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
@@ -29,13 +32,73 @@ import me.rerere.ai.ui.SYSTEM_PROMPT_STABLE_SECTION
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessageChoice
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.util.AudioEncodingException
 import me.rerere.ai.util.KeyRoulette
+import me.rerere.ai.util.wrapPcmAsWav
+import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Test
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.nio.file.Files
+import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 
 class ResponseApiCodexTest {
+    @Test
+    fun `Codex reuses the connection across shared pool eviction while API keys retain the shared pool`() = runBlocking {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val url = "http://127.0.0.1:${server.address.port}"
+        val peers = CopyOnWriteArrayList<InetSocketAddress>()
+        val events = (
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n" +
+                "data: {\"type\":\"response.completed\",\"response\":{}}\n\n"
+        ).encodeToByteArray()
+        server.createContext("/responses") { exchange ->
+            peers.add(exchange.remoteAddress)
+            exchange.requestBody.use { it.readBytes() }
+            exchange.responseHeaders.set("Content-Type", "text/event-stream")
+            exchange.sendResponseHeaders(200, events.size.toLong())
+            exchange.responseBody.use { it.write(events) }
+        }
+        val client = OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .callTimeout(5, TimeUnit.SECONDS)
+            .addInterceptor { chain ->
+                chain.proceed(chain.request().newBuilder().url("$url/responses").build())
+            }
+            .build()
+        server.start()
+        try {
+            val api = ResponseAPI(client) { OpenAICodexCredentials("token", "refresh", "account") }
+            val subscription = ProviderSetting.OpenAI(
+                authType = OpenAIAuthType.CHATGPT_SUBSCRIPTION,
+                baseUrl = OPENAI_CODEX_BASE_URL,
+                useResponseApi = true,
+            )
+            val messages = listOf(UIMessage.user("hello"))
+            val params = TextGenerationParams(Model(modelId = "gpt-5.6-sol"), suppressContentLogs = true)
+            api.streamText(subscription, messages, params).toList()
+            client.connectionPool.evictAll()
+            api.generateText(subscription, messages, params)
+            assertEquals(2, peers.size)
+            assertEquals(peers[0], peers[1])
+            assertEquals(0, client.connectionPool.connectionCount())
+
+            val relay = ProviderSetting.OpenAI(baseUrl = url, apiKey = "key", useResponseApi = true)
+            api.streamText(relay, messages, params).toList()
+            assertEquals(1, client.connectionPool.connectionCount())
+        } finally {
+            server.stop(0)
+            client.connectionPool.evictAll()
+            client.dispatcher.executorService.shutdown()
+        }
+    }
+
     @Test
     fun explicitCatalogDenialOverridesReasoningFamilyInRequest() {
         val api = ResponseAPI(okhttp3.OkHttpClient())
@@ -61,6 +124,126 @@ class ResponseApiCodexTest {
         )
 
         assertEquals("true", body["stream"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun `Astra subscription preserves audio bytes and order in mixed and audio only turns`() {
+        val file = Files.createTempFile("test voice ", ".m4a").toFile()
+        try {
+            val recording = byteArrayOf(0, 0, 0, 20) + "ftypM4A ".toByteArray() + ByteArray(128) { it.toByte() }
+            file.writeBytes(recording)
+            val wav = Base64.getEncoder().encodeToString(wrapPcmAsWav(byteArrayOf(0, 1, 2, 3)))
+            for (usePrefix in listOf(true, false)) {
+                val body = ResponseAPI(okhttp3.OkHttpClient()).buildRequestBody(
+                    providerSetting = ProviderSetting.OpenAI(
+                        baseUrl = OPENAI_CODEX_BASE_URL,
+                        authType = OpenAIAuthType.CHATGPT_SUBSCRIPTION,
+                    ),
+                    messages = listOf(
+                        UIMessage.system("instructions"),
+                        UIMessage(
+                            role = MessageRole.USER,
+                            parts = listOf(UIMessagePart.Audio("data:audio/x-wav;base64,$wav")),
+                        ),
+                        UIMessage.assistant("heard"),
+                        UIMessage(
+                            role = MessageRole.USER,
+                            parts = listOf(
+                                UIMessagePart.Text("listen"),
+                                UIMessagePart.Audio(file.toURI().toASCIIString()),
+                            ),
+                        ),
+                    ),
+                    params = TextGenerationParams(
+                        model = Model(modelId = "gpt-6.3-astra"),
+                        useGptChatPrefix = usePrefix,
+                        customHeaders = listOf(CustomHeader("session-id", "voice-session")),
+                    ),
+                    stream = false,
+                )
+                assertEquals(JsonPrimitive(true), body["stream"])
+                assertEquals(JsonPrimitive(false), body["store"])
+                assertEquals(JsonPrimitive("voice-session"), body["prompt_cache_key"])
+                val input = body.getValue("input").jsonArray
+                val history = input.takeLast(3).map { it.jsonObject }
+                assertEquals(listOf("user", "assistant", "user"), history.map { it.getValue("role").jsonPrimitive.content })
+                val previous = history.first().getValue("content").jsonArray.single().jsonObject
+                assertEquals(JsonPrimitive("data:audio/wav;base64,$wav"), previous["audio_url"])
+                val current = history.last().getValue("content").jsonArray
+                assertEquals(2, current.size)
+                assertEquals(JsonPrimitive("listen"), current[0].jsonObject["text"])
+                val audio = current[1].jsonObject
+                assertEquals(setOf("type", "audio_url"), audio.keys)
+                assertEquals(JsonPrimitive("input_audio"), audio["type"])
+                assertEquals(
+                    JsonPrimitive("data:audio/mp4;base64,${Base64.getEncoder().encodeToString(recording)}"),
+                    audio["audio_url"],
+                )
+            }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun `Responses keeps multiple audio parts and normalizes their MIME types`() {
+        val formats = listOf("mp3" to "mpeg", "x-m4a" to "mp4", "ogg" to "ogg", "webm" to "webm")
+        val message = UIMessage(
+            role = MessageRole.USER,
+            parts = formats.map { (source, _) -> UIMessagePart.Audio("data:audio/$source;base64,AQID") },
+        )
+        val input = ResponseAPI(okhttp3.OkHttpClient()).buildMessages(listOf(message))
+        val content = input.single().jsonObject.getValue("content").jsonArray
+        assertEquals(
+            formats.map { (_, expected) -> "data:audio/$expected;base64,AQID" },
+            content.map { it.jsonObject.getValue("audio_url").jsonPrimitive.content },
+        )
+    }
+
+    @Test
+    fun `Responses never sends audio from non user roles or tool output`() {
+        val audio = UIMessagePart.Audio("data:audio/mp3;base64,AQID")
+        val tool = UIMessagePart.Tool(
+            toolCallId = "call_1",
+            toolName = "lookup",
+            input = "{}",
+            output = listOf(audio, UIMessagePart.Text("result")),
+        )
+        val input = ResponseAPI(okhttp3.OkHttpClient()).buildMessages(
+            messages = listOf(
+                UIMessage(role = MessageRole.SYSTEM, parts = listOf(audio)),
+                UIMessage(role = MessageRole.TOOL, parts = listOf(audio)),
+                UIMessage(role = MessageRole.ASSISTANT, parts = listOf(audio, tool)),
+            ),
+            keepSystemPositions = true,
+        )
+        assertEquals(2, input.size)
+        assertEquals(JsonPrimitive("result"), input.last().jsonObject["output"])
+        assertFalse(input.toString().contains("AQID"))
+    }
+
+    @Test
+    fun `Responses fails locally without exposing missing paths or invalid audio`() {
+        val api = ResponseAPI(okhttp3.OkHttpClient())
+        for (url in listOf(
+            "file:///missing/private-recording.m4a",
+            "data:audio/wav;base64,private-recording!",
+            "data:audio/unknown;base64,AQID",
+            "data:audio/mp4;base64,",
+        )) {
+            val failure = assertThrows(AudioEncodingException::class.java) {
+                api.buildMessages(
+                    listOf(
+                        UIMessage(
+                            role = MessageRole.USER,
+                            parts = listOf(UIMessagePart.Audio(url), UIMessagePart.Text("listen")),
+                        )
+                    )
+                )
+            }
+            assertFalse(failure.message.orEmpty().contains("private-recording"))
+            assertNull(failure.cause)
+        }
     }
 
     @Test

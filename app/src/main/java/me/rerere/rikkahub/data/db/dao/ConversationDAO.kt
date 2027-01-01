@@ -12,6 +12,22 @@ import me.rerere.rikkahub.data.repository.LightConversationEntity
 
 @Dao
 interface ConversationDAO {
+    @Query("SELECT assistant_id FROM conversationentity WHERE id = :id")
+    suspend fun ownerOf(id: String): String?
+
+    @Query("SELECT assistant_id FROM conversationentity WHERE id = :id")
+    fun observeOwner(id: String): Flow<String?>
+
+    @Query("""
+        SELECT c.id, c.assistant_id AS assistantId FROM conversationentity AS c
+        WHERE c.id IN (:ids)
+          AND EXISTS (SELECT 1 FROM message_node AS n WHERE n.conversation_id = c.id)
+    """)
+    suspend fun nonEmptyConversationOwners(ids: List<String>): List<ConversationOwner>
+
+    @Query("SELECT id FROM conversationentity WHERE assistant_id IN (:owners) ORDER BY update_at DESC, id DESC LIMIT 1")
+    suspend fun latestUpdatedId(owners: List<String>): String?
+
     @Query("SELECT * FROM conversationentity ORDER BY is_pinned DESC, update_at DESC")
     fun getAll(): Flow<List<ConversationEntity>>
 
@@ -24,8 +40,11 @@ interface ConversationDAO {
     @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt FROM conversationentity WHERE assistant_id = :assistantId ORDER BY is_pinned DESC, update_at DESC")
     fun getConversationsOfAssistantPaging(assistantId: String): PagingSource<Int, LightConversationEntity>
 
-    @Query("SELECT * FROM conversationentity WHERE assistant_id = :assistantId ORDER BY is_pinned DESC, update_at DESC LIMIT :limit")
-    suspend fun getRecentConversationsOfAssistant(assistantId: String, limit: Int): List<ConversationEntity>
+    @Query("SELECT id FROM conversationentity WHERE assistant_id = :assistantId ORDER BY is_pinned DESC, update_at DESC LIMIT 1")
+    suspend fun mostRecentId(assistantId: String): String?
+
+    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt FROM conversationentity WHERE assistant_id = :assistantId ORDER BY is_pinned DESC, update_at DESC LIMIT :limit")
+    suspend fun recentSummaries(assistantId: String, limit: Int): List<LightConversationEntity>
 
     @Query("SELECT * FROM conversationentity WHERE title LIKE '%' || :searchText || '%' ORDER BY is_pinned DESC, update_at DESC")
     fun searchConversations(searchText: String): Flow<List<ConversationEntity>>
@@ -92,3 +111,5 @@ interface ConversationDAO {
 }
 
 data class ConversationDayCount(val day: String, val count: Int)
+
+data class ConversationOwner(val id: String, val assistantId: String)

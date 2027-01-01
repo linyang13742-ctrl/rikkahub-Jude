@@ -15,6 +15,7 @@ import me.rerere.rikkahub.data.model.AutoCompressConfig
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.messagesForGeneration
 import me.rerere.rikkahub.data.voice.withoutVoiceCallAudioTagsForNormalContext
+import me.rerere.rikkahub.data.mcp.mcpTaskSummaryPrompt
 import me.rerere.rikkahub.data.voice.voiceCallSummaryPrompt
 import kotlin.uuid.Uuid
 
@@ -28,6 +29,7 @@ internal class MidTurnAutoCompression(
     private val persist: suspend () -> Unit,
     private val compress: suspend (AutoCompressionPlan, AutoCompressConfig?, Int) -> Result<Unit>,
     private val onFailure: (Throwable) -> Unit,
+    private val taskCutoff: UIMessage? = null,
 ) {
     private val continuationBoundary = initialMessages.size -
         if (initialMessages.lastOrNull()?.getTools()?.any { it.canResumeExecution } == true) 1 else 0
@@ -55,12 +57,13 @@ internal class MidTurnAutoCompression(
         if (userIndex < 0) return null
         // Keep the entire user turn, including earlier assistant tool continuations, not just its last two nodes.
         val protectedCount = conversation.visibleMessageNodes.size - userIndex
-        val config = if (assistant.allowConversationSystemPrompt) conversation.autoCompressConfig else assistant.autoCompressConfig
+        val config = assistant.compressionFor(conversation)
         val chatModel = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
         val fixedOverheadTokens = estimateStaticContextOverheadTokens(settings, assistant, conversation)
+        val budget = resolveCompressionContextBudget(settings, chatModel, config)
         val plan = midTurnCompressionPlan(
-            conversation, config, resolveCompressionContextBudget(settings, chatModel),
-            chatModelSafetyTriggerTokens(chatModel), chatModelContextWindowTokens(chatModel), executedTools,
+            conversation, config, budget,
+            chatModelSafetyTriggerTokens(chatModel), budget.chatWindow, executedTools,
             fixedOverheadTokens = fixedOverheadTokens,
         ) ?: return null
         if (lastCompressedStep >= 0 && stepIndex - lastCompressedStep <= 1) {
@@ -74,8 +77,8 @@ internal class MidTurnAutoCompression(
             compress(plan.copy(keepRecentMessages = keep), config, protectedCount.coerceAtLeast(2)).getOrThrow()
             currentCoroutineContext().ensureActive()
             val updated = currentConversation()
-            val version = compressionUsageContextVersion(updated.compressedSummary, updated.activeCompressedMessageNodeIds)
-            val oldVersion = compressionUsageContextVersion(conversation.compressedSummary, conversation.activeCompressedMessageNodeIds)
+            val version = compressionUsageContextVersion(updated.compressedSummary, updated.compressionContextNodeIds)
+            val oldVersion = compressionUsageContextVersion(conversation.compressedSummary, conversation.compressionContextNodeIds)
             if (version == oldVersion) {
                 compressionUseless = true
                 null
@@ -87,7 +90,7 @@ internal class MidTurnAutoCompression(
                     .map(UIMessage::withoutVoiceCallAudioTagsForNormalContext)
                 MidTurnCompressionRefresh(
                     prefix, updated.compressedSummary, version,
-                    updated.voiceCallSummaryPrompt(),
+                    updated.voiceCallSummaryPrompt(), updated.mcpTaskSummaryPrompt(taskCutoff = taskCutoff),
                 )
             }
         } catch (failure: Throwable) {

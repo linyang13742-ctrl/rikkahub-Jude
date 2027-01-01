@@ -3,8 +3,6 @@ package me.rerere.rikkahub.data.voice
 import android.util.Log
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.util.GenerationResponseDiagnostics
-import me.rerere.ai.ui.ChatVoiceReplySegment
-import me.rerere.ai.ui.ChatVoiceReplySegmentType
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.datastore.Settings
@@ -24,11 +22,13 @@ class ChatVoiceReplyMaterializer(
         onUpdate: (Conversation) -> Unit,
         settings: Settings,
         diagnostics: GenerationResponseDiagnostics? = null,
+        onTranscript: ((String) -> Unit)? = null,
     ) {
         val currentMessages = conversation.currentMessages
         val target = findChatVoiceReplyMaterializationTarget(
             messages = currentMessages,
             generationBaseMessageIds = generationBaseMessageIds,
+            onTranscript = onTranscript,
         ) ?: run {
             val inspection = inspectChatVoiceReplyMaterialization(
                 conversation = conversation,
@@ -59,6 +59,8 @@ class ChatVoiceReplyMaterializer(
                 if (failure is CancellationException) "cancelled" else "failure",
                 error = failure,
                 materialization = true,
+                transcriptStripped = target.parsedReply.transcriptStripped,
+                translatedSegment = target.parsedReply.segments.any { it.hasInlineTranslation },
             )
             throw failure
         }
@@ -69,6 +71,8 @@ class ChatVoiceReplyMaterializer(
             voiceError = voiceError?.code?.name,
             error = result.failure,
             materialization = true,
+            transcriptStripped = target.parsedReply.transcriptStripped,
+            translatedSegment = target.parsedReply.segments.any { it.hasInlineTranslation },
         )
         val updated = conversation.updateReplyMessage(target.replyMessage.id) { result.message }
         onUpdate(result.newError?.let { updated.updateChatVoiceReplyToolError(target.toolMessageId, it) } ?: updated)
@@ -110,8 +114,7 @@ class ChatVoiceReplyMaterializer(
                 materialized = materialized.expandChatVoiceReplySegment(
                     segmentIndex = segmentIndex,
                     replacements = audioGroups.map { group ->
-                        ChatVoiceReplySegment(
-                            type = ChatVoiceReplySegmentType.VOICE,
+                        segment.copy(
                             text = group.text,
                             audioSegments = group.audioSegments,
                         )
@@ -236,6 +239,7 @@ internal fun inspectChatVoiceReplyMaterialization(
 internal fun findChatVoiceReplyMaterializationTarget(
     messages: List<UIMessage>,
     generationBaseMessageIds: Set<Uuid>,
+    onTranscript: ((String) -> Unit)? = null,
 ): ChatVoiceReplyMaterializationTarget? {
     val toolMessageIndex = messages.indexOfLast { message ->
         message.id !in generationBaseMessageIds && message.parts.any { part ->
@@ -248,7 +252,7 @@ internal fun findChatVoiceReplyMaterializationTarget(
 
     val toolMessage = messages[toolMessageIndex]
     if (toolMessage.role != MessageRole.ASSISTANT) return null
-    val reply = toolMessage.chatVoiceReplyDraft() ?: return null
+    val reply = toolMessage.chatVoiceReplyDraft(onTranscript) ?: return null
     val replyMessage = messages
         .drop(toolMessageIndex + 1)
         .asReversed()

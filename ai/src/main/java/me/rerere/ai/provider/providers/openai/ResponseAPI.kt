@@ -8,6 +8,8 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArrayBuilder
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
@@ -32,6 +34,9 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.providers.AssistantTurnProtocol
 import me.rerere.ai.provider.providers.PartGroup
+import me.rerere.ai.provider.providers.SendProvider
+import me.rerere.ai.provider.providers.prepareGenerationRequest
+import me.rerere.ai.provider.providers.withRequestSendTiming
 import me.rerere.ai.provider.providers.groupPartsByToolBoundary
 import me.rerere.ai.provider.providers.isGeminiOpenAiEndpoint
 import me.rerere.ai.provider.providers.toGeminiToolSchema
@@ -49,6 +54,9 @@ import me.rerere.ai.util.recordProviderFailure
 import me.rerere.ai.util.SSEEventSource
 import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.encodeBase64
+import me.rerere.ai.util.encodeResponsesAudioUrl
+import me.rerere.common.android.recordToolImages
+import me.rerere.ai.util.encodeMedia
 import me.rerere.ai.util.json
 import me.rerere.ai.util.mergeCustomBody
 import java.io.IOException
@@ -58,19 +66,18 @@ import me.rerere.ai.util.streamProviderError
 import me.rerere.ai.util.parseErrorDetail
 import me.rerere.ai.util.toHeaders
 import me.rerere.common.http.await
-import me.rerere.common.http.withoutAutomaticReplay
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.common.http.jsonPrimitiveOrNull
+import okhttp3.ConnectionPool
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import me.rerere.common.http.suppressContentLogs
 import me.rerere.common.http.privateRequestFailure
-import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
+import java.util.concurrent.TimeUnit
 import kotlin.time.Clock
 
 private const val TAG = "ResponseAPI"
@@ -89,11 +96,38 @@ internal fun okhttp3.Request.Builder.acceptEventStream(): okhttp3.Request.Builde
     header("Accept", EVENT_STREAM_MEDIA_TYPE)
 
 class ResponseAPI(
-    private val client: OkHttpClient,
+    client: OkHttpClient,
     keyRoulette: KeyRoulette = KeyRoulette.default(),
     codexTokenProvider: OpenAICodexTokenProvider? = null,
 ) : OpenAIImpl {
+    private val client = client.withRequestSendTiming()
+    // The shared pool evicts idle connections after 60 s. Keep Codex warm between
+    // turns without changing the injected pool policy for API-key endpoints.
+    private val codexClient = this.client.newBuilder()
+        .connectionPool(ConnectionPool(5, 30, TimeUnit.MINUTES))
+        .build()
     private val authenticator = OpenAIRequestAuthenticator(keyRoulette, codexTokenProvider)
+
+    private suspend fun prepareRequest(
+        providerSetting: ProviderSetting.OpenAI,
+        messages: List<UIMessage>,
+        params: TextGenerationParams,
+        stream: Boolean,
+    ) = prepareGenerationRequest(SendProvider.OPENAI_RESPONSES, params, payload = {
+        buildRequestBody(providerSetting, messages, params, stream)
+    }) { body ->
+        val baseUrl = providerSetting.responsesBaseUrl()
+        val builder = Request.Builder()
+            .url("$baseUrl${providerSetting.responsesPath}")
+            .headers(params.customHeaders.toHeaders())
+            .suppressContentLogs(params.suppressContentLogs)
+            .post(body)
+            .apply {
+                if (stream) acceptEventStream() else addHeader("Content-Type", "application/json")
+            }
+            .configureReferHeaders(baseUrl)
+        authenticate { authenticator.authenticate(builder, providerSetting).build() }
+    }
 
     override suspend fun generateText(
         providerSetting: ProviderSetting.OpenAI,
@@ -107,21 +141,7 @@ class ResponseAPI(
             )
         }
 
-        val requestBody = buildRequestBody(
-            providerSetting = providerSetting,
-            messages = messages,
-            params = params,
-            stream = false,
-        )
-        val responsesBaseUrl = providerSetting.responsesBaseUrl()
-        val requestBuilder = Request.Builder()
-            .url("$responsesBaseUrl${providerSetting.responsesPath}")
-            .headers(params.customHeaders.toHeaders())
-            .suppressContentLogs(params.suppressContentLogs)
-            .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()).withoutAutomaticReplay())
-            .addHeader("Content-Type", "application/json")
-            .configureReferHeaders(responsesBaseUrl)
-        val request = authenticator.authenticate(requestBuilder, providerSetting).build()
+        val request = prepareRequest(providerSetting, messages, params, stream = false)
 
         return client.newCall(request).await { response ->
             if (!response.isSuccessful) {
@@ -150,21 +170,7 @@ class ResponseAPI(
         messages: List<UIMessage>,
         params: TextGenerationParams
     ): Flow<MessageChunk> = callbackFlow {
-        val requestBody = buildRequestBody(
-            providerSetting = providerSetting,
-            messages = messages,
-            params = params,
-            stream = true,
-        )
-        val responsesBaseUrl = providerSetting.responsesBaseUrl()
-        val requestBuilder = Request.Builder()
-            .url("$responsesBaseUrl${providerSetting.responsesPath}")
-            .headers(params.customHeaders.toHeaders())
-            .suppressContentLogs(params.suppressContentLogs)
-            .acceptEventStream()
-            .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()).withoutAutomaticReplay())
-            .configureReferHeaders(responsesBaseUrl)
-        val request = authenticator.authenticate(requestBuilder, providerSetting).build()
+        val request = prepareRequest(providerSetting, messages, params, stream = true)
 
         val completedNormally = AtomicBoolean(false)
         val toolCalls = ResponseToolCallEvents()
@@ -261,9 +267,10 @@ class ResponseAPI(
             }
         }
 
+        val isSubscription = providerSetting.authType == OpenAIAuthType.CHATGPT_SUBSCRIPTION
         val eventSource = SSEEventSource.factory(
-            callFactory = client,
-            allowMissingContentType = providerSetting.authType == OpenAIAuthType.CHATGPT_SUBSCRIPTION,
+            callFactory = if (isSubscription) codexClient else client,
+            allowMissingContentType = isSubscription,
         )
             .newEventSource(request, listener)
 
@@ -297,17 +304,20 @@ class ResponseAPI(
             }
             if (params.maxTokens != null) put("max_output_tokens", params.maxTokens)
 
-            val systemParts = messages
-                .filter { it.role == MessageRole.SYSTEM }
-                .flatMap { message -> message.parts.filterIsInstance<UIMessagePart.Text>() }
-            val prompt = buildResponsePrompt(
-                systemParts = systemParts,
-                messageItems = buildMessages(
-                    messages,
-                    includeReasoning = isDeepSeek || providerSetting.authType == OpenAIAuthType.CHATGPT_SUBSCRIPTION,
-                    useReasoningText = isDeepSeek,
-                ),
+            val gptPrompt = if (params.useGptChatPrefix) messages.splitGptChatPrompt() else null
+            val items = buildMessages(
+                gptPrompt?.history ?: messages,
+                includeReasoning = isDeepSeek || providerSetting.authType == OpenAIAuthType.CHATGPT_SUBSCRIPTION,
+                useReasoningText = isDeepSeek,
+                keepSystemPositions = gptPrompt != null,
             )
+            val prompt = if (gptPrompt != null) {
+                ResponsePromptPayload(gptPrompt.instructions, items)
+            } else {
+                val systemParts = messages.filter { it.role == MessageRole.SYSTEM }
+                    .flatMap { it.parts.filterIsInstance<UIMessagePart.Text>() }
+                buildResponsePrompt(systemParts, items)
+            }
             prompt.instructions?.let { put("instructions", it) }
             put("input", prompt.input)
             if (isCodexSubscription) {
@@ -408,16 +418,18 @@ class ResponseAPI(
         messages: List<UIMessage>,
         includeReasoning: Boolean = false,
         useReasoningText: Boolean = false,
+        keepSystemPositions: Boolean = false,
     ) = buildJsonArray {
-        messages
-            .filter { it.isValidToUpload() && it.role != MessageRole.SYSTEM }
-            .forEach { message ->
-                if (message.role == MessageRole.ASSISTANT) {
-                    addAssistantItems(message, includeReasoning, useReasoningText)
-                } else {
-                    addUserItems(message)
+        messages.filter { it.isValidToUpload() }.forEach { message ->
+            when (message.role) {
+                MessageRole.SYSTEM -> if (keepSystemPositions) {
+                    val text = message.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+                    if (text.isNotBlank()) addDeveloperInstruction(text)
                 }
+                MessageRole.ASSISTANT -> addAssistantItems(message, includeReasoning, useReasoningText)
+                else -> addUserItems(message)
             }
+        }
     }
 
     private fun JsonArrayBuilder.addAssistantItems(
@@ -450,7 +462,7 @@ class ResponseAPI(
                             }
 
                             is UIMessagePart.Image -> {
-                                val callId = part.metadata?.get("openai_image_call_id")?.jsonPrimitive?.contentOrNull
+                                val callId = part.openAIImageCallId
                                 if (callId != null) {
                                     if (contentBuffer.isNotEmpty()) {
                                         addContentItem(MessageRole.ASSISTANT, contentBuffer)
@@ -491,9 +503,7 @@ class ResponseAPI(
                         add(buildJsonObject {
                             put("type", "function_call_output")
                             put("call_id", tool.toolCallId)
-                            put(
-                                "output",
-                                tool.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text })
+                            put("output", tool.responseOutput())
                         })
                         toolEmittedSinceReasoning = true
                     }
@@ -537,8 +547,36 @@ class ResponseAPI(
         })
     }
 
+    private fun UIMessagePart.Tool.responseOutput(): JsonElement {
+        fun textOnly() = JsonPrimitive(output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text })
+        if (output.none { it is UIMessagePart.Image }) return textOnly()
+
+        val blocks = output.mapNotNull { part ->
+            when (part) {
+                is UIMessagePart.Text -> buildJsonObject {
+                    put("type", "input_text")
+                    put("text", part.text)
+                }
+                is UIMessagePart.Image -> part.encodeBase64().getOrNull()?.let { image ->
+                    buildJsonObject {
+                        put("type", "input_image")
+                        put("image_url", image.base64)
+                    }
+                }
+                else -> null
+            }
+        }
+        val imageCount = blocks.count { it["type"] == JsonPrimitive("input_image") }
+        if (imageCount == 0) return textOnly()
+        recordToolImages("openai_responses", imageCount)
+        return JsonArray(blocks)
+    }
+
     private fun JsonArrayBuilder.addUserItems(message: UIMessage) {
-        val contentParts = message.parts.filter { it is UIMessagePart.Text || it is UIMessagePart.Image }
+        val contentParts = message.parts.filter {
+            it is UIMessagePart.Text || it is UIMessagePart.Image || it is UIMessagePart.Video ||
+                (message.role == MessageRole.USER && it is UIMessagePart.Audio)
+        }
         if (contentParts.isNotEmpty()) {
             addContentItem(message.role, contentParts)
         }
@@ -550,8 +588,9 @@ class ResponseAPI(
         add(buildJsonObject {
             put("role", JsonPrimitive(role.name.lowercase()))
 
-            if (parts.isOnlyTextPart()) {
-                put("content", (parts.first() as UIMessagePart.Text).text)
+            val singleText = parts.singleOrNull() as? UIMessagePart.Text
+            if (singleText != null) {
+                put("content", singleText.text)
             } else {
                 putJsonArray("content") {
                     parts.forEach { part ->
@@ -574,6 +613,23 @@ class ResponseAPI(
                                         put("type", "input_text")
                                         put("text", "Error: Failed to encode image to base64")
                                     }
+                                })
+                            }
+
+                            is UIMessagePart.Audio -> {
+                                add(buildJsonObject {
+                                    put("type", "input_audio")
+                                    put("audio_url", part.encodeResponsesAudioUrl())
+                                })
+                            }
+
+                            is UIMessagePart.Video -> {
+                                val encodedVideo = part.encodeMedia(withPrefix = true).getOrElse {
+                                    throw IllegalStateException("Failed to encode video: ${it.message}", it)
+                                }
+                                add(buildJsonObject {
+                                    put("type", "input_video")
+                                    put("video_url", encodedVideo.base64)
                                 })
                             }
 
@@ -912,12 +968,6 @@ internal suspend fun collectStreamingTextGeneration(
 
 private fun isModelAllowTemperature(model: Model): Boolean {
     return !ModelRegistry.OPENAI_O_MODELS.match(model.modelId) && !ModelRegistry.GPT_5.match(model.modelId)
-}
-
-private fun List<UIMessagePart>.isOnlyTextPart(): Boolean {
-    val gonnaSend = filter { it is UIMessagePart.Text || it is UIMessagePart.Image }.size
-    val texts = filter { it is UIMessagePart.Text }.size
-    return gonnaSend == texts && texts == 1
 }
 
 internal data class ResponseProviderCapabilities(

@@ -13,7 +13,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import me.rerere.common.android.Logging
@@ -26,18 +25,35 @@ import kotlin.time.TimeSource
 class HeartbeatForegroundService : Service(), KoinComponent {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var executionJob: Job? = null
+    private var executionWakeLock: HeartbeatWakeLock? = null
     private var executionAssistantId: String? = null
     @Volatile
     private var destroyed = false
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val handoff = HeartbeatWakeLock.takeHandoff(intent?.getLongExtra(EXTRA_WAKE_TOKEN, 0L) ?: 0L)
+        try {
+            return handleStart(intent, startId, handoff)
+        } finally {
+            // Promotion failures, stale alarms and busy starts never transfer ownership to a job.
+            if (handoff !== executionWakeLock) handoff?.release()
+        }
+    }
+
+    private fun handleStart(intent: Intent?, startId: Int, handoff: HeartbeatWakeLock?): Int {
+        val borrowed = intent?.action == WATCH
         try {
             HeartbeatNotifications.createChannel(this)
             startForeground(
                 HeartbeatNotifications.RUNNING_NOTIFICATION_ID,
-                HeartbeatNotifications.serviceNotification(this, generating = false),
+                HeartbeatNotifications.serviceNotification(this, generating = executionJob?.isActive == true, silent = borrowed),
             )
         } catch (error: Exception) {
+            if (borrowed) {
+                borrowing = false
+                stopSelf(startId)
+                return START_NOT_STICKY
+            }
             val detail = error.toHeartbeatDiagnosticDetail(stage = "startForeground")
             val source = intent?.getStringExtra(EXTRA_TRIGGER_SOURCE) ?: "service_start"
             val readOnlyTest = intent?.getBooleanExtra(EXTRA_READ_ONLY_TEST, false) == true
@@ -68,6 +84,12 @@ class HeartbeatForegroundService : Service(), KoinComponent {
             return START_NOT_STICKY
         }
 
+        // A watch-only start must never run queued heartbeats or become sticky after process death.
+        if (borrowed) {
+            if (!watching && executionJob?.isActive != true && !heartbeatEnabled(this)) stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        borrowing = false
         val triggerRequested = intent?.getBooleanExtra(EXTRA_TRIGGER, false) == true
         val forceTrigger = intent?.getBooleanExtra(EXTRA_FORCE_TRIGGER, false) == true
         val readOnlyTest = intent?.getBooleanExtra(EXTRA_READ_ONLY_TEST, false) == true
@@ -79,6 +101,7 @@ class HeartbeatForegroundService : Service(), KoinComponent {
         }
         if (triggerRequested) {
             requestRun(
+                handoff = handoff,
                 forceTrigger = forceTrigger,
                 source = intent.getStringExtra(EXTRA_TRIGGER_SOURCE).orEmpty(),
                 readOnlyTest = readOnlyTest,
@@ -107,6 +130,7 @@ class HeartbeatForegroundService : Service(), KoinComponent {
         forceTrigger: Boolean,
         source: String,
         readOnlyTest: Boolean,
+        handoff: HeartbeatWakeLock? = null,
         targetAssistantId: String? = null,
         expectedTriggerAt: Long? = null,
         draft: HeartbeatConfig? = null,
@@ -173,7 +197,8 @@ class HeartbeatForegroundService : Service(), KoinComponent {
         }
 
         executionAssistantId = runAssistantId
-        executionJob = serviceScope.launch {
+        val wakeLock = handoff ?: HeartbeatWakeLock.create(this)
+        executionJob = wakeLock.launch(serviceScope) {
             var store: HeartbeatConfigStore? = null
             var gateAcquired = false
             var privateRun = false
@@ -187,6 +212,8 @@ class HeartbeatForegroundService : Service(), KoinComponent {
                 val initialSentinelState = activeStore.readSentinelState()
                 sentinelCycleWasActive = initialSentinelState.active
                 val executionConfig = config.forCurrentCycle(initialSentinelState)
+                val runTimeoutMillis = (draft?.generationTimeoutSeconds ?: executionConfig.generationTimeoutSeconds) * 1_000L
+                wakeLock.acquireForRun(runTimeoutMillis)
                 if (!config.enabled) {
                     activeStore.recordRunStatus(
                         phase = HeartbeatRunPhase.SKIPPED_DISABLED,
@@ -200,8 +227,7 @@ class HeartbeatForegroundService : Service(), KoinComponent {
                             HeartbeatRunImpact.SKIPPED
                         },
                     )
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    stopUnlessWatching()
                     return@launch
                 }
                 if (runAssistantId != null &&
@@ -305,7 +331,6 @@ class HeartbeatForegroundService : Service(), KoinComponent {
                 HeartbeatNotifications.updateServiceStatus(this@HeartbeatForegroundService, generating = true)
 
                 if (privateRun) Logging.log(TAG, "run=$runStartedAtMillis event=start")
-                val runTimeoutMillis = (draft?.generationTimeoutSeconds ?: executionConfig.generationTimeoutSeconds) * 1_000L
                 val runDeadline = TimeSource.Monotonic.markNow() + runTimeoutMillis.milliseconds
                 val result = withTimeout(runTimeoutMillis) {
                     HeartbeatGenerationWorkflow(this@HeartbeatForegroundService).run(
@@ -446,8 +471,7 @@ class HeartbeatForegroundService : Service(), KoinComponent {
                                 )
                             } else {
                                 HeartbeatScheduler.cancel(this@HeartbeatForegroundService, runAssistantId)
-                                stopForeground(STOP_FOREGROUND_REMOVE)
-                                stopSelf()
+                                stopUnlessWatching()
                             }
                         }
                         activeStore.close()
@@ -455,6 +479,7 @@ class HeartbeatForegroundService : Service(), KoinComponent {
                 }
             }
         }.also { job ->
+            executionWakeLock = wakeLock
             val appContext = applicationContext
             job.invokeOnCompletion { HeartbeatScheduler.rearmEarliest(appContext) }
         }
@@ -475,9 +500,20 @@ class HeartbeatForegroundService : Service(), KoinComponent {
         HeartbeatScheduler.rearmEarliest(this)
     }
 
+    private fun stopUnlessWatching() {
+        if (watching) {
+            borrowing = true
+        } else {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
     override fun onDestroy() {
+        borrowing = false
         destroyed = true
         executionJob?.cancel()
+        executionWakeLock?.release()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -486,6 +522,7 @@ class HeartbeatForegroundService : Service(), KoinComponent {
 
     companion object {
         const val EXTRA_TRIGGER = "trigger"
+        internal const val EXTRA_WAKE_TOKEN = "wake_token"
         const val EXTRA_FORCE_TRIGGER = "force_trigger"
         const val EXTRA_TRIGGER_SOURCE = "trigger_source"
         const val EXTRA_TEST_DRAFT = "test_draft"
@@ -494,7 +531,39 @@ class HeartbeatForegroundService : Service(), KoinComponent {
         const val EXTRA_EXPECTED_TRIGGER_AT = "expected_trigger_at"
         private const val TAG = "HeartbeatForeground"
 
+        private const val WATCH = "heartbeat.watch"
+        @Volatile private var watching = false
+        @Volatile private var borrowing = false
+
+        private fun heartbeatEnabled(context: Context) = HeartbeatConfigStore(context).run {
+            try { readAllConfigs().any { it.enabled } } finally { close() }
+        }
+
+        @Synchronized
+        internal fun watch(context: Context, active: Boolean) {
+            watching = active && !me.rerere.rikkahub.service.UsageReminderService.foreground.value
+            if (watching && !borrowing && !heartbeatEnabled(context)) {
+                borrowing = true
+                try {
+                    androidx.core.content.ContextCompat.startForegroundService(
+                        context, Intent(context, HeartbeatForegroundService::class.java).setAction(WATCH)
+                    )
+                } catch (_: RuntimeException) {
+                    // Android may deny background promotion. The next foreground transition retries.
+                    borrowing = false
+                }
+            } else if (!watching && borrowing) {
+                borrowing = false
+                if (!heartbeatEnabled(context)) stopPersistent(context)
+            }
+        }
+
+        @Synchronized
         fun stopPersistent(context: Context) {
+            if (watching) {
+                watch(context, true)
+                return
+            }
             context.stopService(Intent(context, HeartbeatForegroundService::class.java))
         }
     }

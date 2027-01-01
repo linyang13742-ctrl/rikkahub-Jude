@@ -18,10 +18,23 @@ import me.rerere.rikkahub.data.model.Sticker
 
 class ChatInputState {
     val textContent = TextFieldState()
+    private val widgetDraft = WidgetDraft()
+
+    fun observeWidgetDraft(text: String) = widgetDraft.observe(text)
+
+    fun fillWidgetDraft(prompt: String): Boolean {
+        // Exiting an edit would turn attachments owned by history into disposable draft files.
+        if (isEditing()) return false
+        val text = widgetDraft.fill(textContent.text.toString(), prompt)
+        textContent.setTextAndPlaceCursorAtEnd(text)
+        return true
+    }
+
     var messageContent by mutableStateOf(listOf<UIMessagePart>())
     var pendingFileImports by mutableIntStateOf(0)
         private set
     var quotedMessage by mutableStateOf<MessageQuote?>(null)
+    internal var reattachRequest by mutableStateOf<ImageReattachment?>(null)
     var editingMessage by mutableStateOf<Uuid?>(null)
         private set
     private var editingRole by mutableStateOf<MessageRole?>(null)
@@ -50,6 +63,8 @@ class ChatInputState {
     }
 
     fun clearInput() {
+        widgetDraft.reset()
+        reattachRequest = null
         pendingStickers = emptyList()
         quotedMessage = null
         textContent.setTextAndPlaceCursorAtEnd("")
@@ -65,7 +80,10 @@ class ChatInputState {
     internal fun allowsStickerSelection() = !isEditing() || editingRole == MessageRole.USER
 
     fun exitEditingMode() {
-        if (isEditing()) pendingStickers = emptyList()
+        if (isEditing()) {
+            pendingStickers = emptyList()
+            messageContent = messageContent.filterNot { it.attachmentUrlOrNull() in editingAttachmentUrls }
+        }
         editingMessage = null
         editingRole = null
         editingParts = null
@@ -73,7 +91,14 @@ class ChatInputState {
     }
 
     fun setMessageText(text: String) {
+        widgetDraft.reset()
         textContent.setTextAndPlaceCursorAtEnd(text)
+    }
+
+    internal fun appendSharedText(text: String) {
+        if (isEditing()) return
+        val previous = textContent.text.toString()
+        setMessageText(if (previous.isEmpty() || previous.endsWith('\n')) previous + text else "$previous\n$text")
     }
 
     fun appendText(content: String) {
@@ -98,6 +123,8 @@ class ChatInputState {
     }
 
     fun setContents(contents: List<UIMessagePart>) {
+        widgetDraft.reset()
+        reattachRequest = null
         pendingStickers = emptyList()
         quotedMessage = null
         val lastTextIndex = contents.indexOfLast { it is UIMessagePart.Text }
@@ -151,7 +178,19 @@ class ChatInputState {
     }
 
     fun isEmpty(): Boolean {
-        return pendingStickers.isEmpty() && getContents().isEmptyInputMessage()
+        return quotedMessage?.image == null && pendingStickers.isEmpty() && getContents().isEmptyInputMessage()
+    }
+
+    internal fun chooseChatImage(quote: MessageQuote, question: String = "") {
+        if (isEditing() || quote.image == null) return
+        quotedMessage = quote.copy(image = quote.image?.copy(reviewed = false), excerpt = null)
+        if (question.isNotBlank() && textContent.text.isBlank()) setMessageText(question)
+    }
+
+    internal fun finishReattachment(request: ImageReattachment) {
+        if (isEditing()) return
+        if (quotedMessage == request.quote) quotedMessage = null
+        if (textContent.text.isBlank() && request.question.isNotBlank()) setMessageText(request.question)
     }
 
     fun addImages(uris: List<Uri>) {
@@ -204,5 +243,46 @@ class ChatInputState {
             is UIMessagePart.Document -> this.url
             else -> null
         }
+    }
+}
+
+internal data class ImageReattachment(val quote: MessageQuote, val question: String)
+
+// Track only the inserted range. Once edited, its text belongs to the user.
+internal class WidgetDraft {
+    private var previous = ""
+    private var start = -1
+    private var end = -1
+
+    fun reset() {
+        previous = ""
+        start = -1
+        end = -1
+    }
+
+    fun observe(text: String) {
+        if (start < 0 || text == previous) return
+        val shift = text.length - previous.length
+        when {
+            text.startsWith(previous.substring(0, end)) -> Unit
+            text.endsWith(previous.substring(start)) -> {
+                start += shift
+                end += shift
+            }
+            else -> return reset()
+        }
+        previous = text
+    }
+
+    fun fill(text: String, option: String): String {
+        observe(text)
+        val base = if (start < 0 && text.isNotEmpty() && !text.endsWith('\n')) "$text\n" else text
+        if (start < 0) {
+            start = base.length
+            end = start
+        }
+        previous = base.replaceRange(start, end, option)
+        end = start + option.length
+        return previous
     }
 }

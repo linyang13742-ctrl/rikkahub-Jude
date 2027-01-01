@@ -5,7 +5,22 @@ import me.rerere.rikkahub.ui.components.ui.InputDialogProperties
 import me.rerere.rikkahub.ui.components.ui.inputDialogInsets
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import me.rerere.ai.ui.UIMessageAnnotation.McpTaskRecord
+import me.rerere.rikkahub.data.mcp.activeMcpTaskRecords
+import me.rerere.rikkahub.ui.components.message.mcpTaskTitle
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.Box
@@ -15,6 +30,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
@@ -43,10 +59,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import me.rerere.rikkahub.ui.theme.LocalLiquidGlass
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -60,6 +78,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.dokar.sonner.ToastType
@@ -81,8 +100,11 @@ import me.rerere.hugeicons.stroke.MessageAdd01
 import me.rerere.hugeicons.stroke.View
 import me.rerere.hugeicons.stroke.ViewOff
 import me.rerere.hugeicons.stroke.Voice
-import me.rerere.rikkahub.ui.components.ai.InitialCompressionTimeModeDialog
+import me.rerere.rikkahub.service.compressionFor
+import me.rerere.rikkahub.service.withEffectiveTime
+import me.rerere.rikkahub.service.hasCompleteCompressionFor
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.tools.LocalToolOption
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getAssistantById
@@ -91,13 +113,28 @@ import me.rerere.rikkahub.data.datastore.getCurrentChatModel
 import me.rerere.rikkahub.data.datastore.withDisplayedAssistant
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.ai.ui.MessageQuote
+import me.rerere.rikkahub.ui.components.message.ImageQuoteSession
+import me.rerere.rikkahub.ui.components.message.ImagePreviewRequest
+import me.rerere.rikkahub.ui.components.message.ImageQuotePreview
+import me.rerere.rikkahub.ui.components.message.LocalImageQuoteSession
+import me.rerere.rikkahub.ui.hooks.ImageReattachment
 import me.rerere.rikkahub.data.model.momentPersonaName
 import me.rerere.rikkahub.data.model.momentScopeId
 import me.rerere.rikkahub.data.model.personaScopeId
 import me.rerere.rikkahub.service.ChatError
+import me.rerere.rikkahub.service.UnreadConversationTracker
+import me.rerere.rikkahub.data.mcp.mcpTaskRecord
+import me.rerere.rikkahub.data.mcp.standaloneMcpTaskRecord
 import me.rerere.rikkahub.data.voice.voiceCallRecord
 import me.rerere.rikkahub.data.voice.VOICE_CALL_UNAVAILABLE_MESSAGE
 import me.rerere.rikkahub.ui.components.ai.ChatInput
+import me.rerere.rikkahub.ui.components.ai.UnreadConversationDot
+import me.rerere.ai.provider.ProviderManager
+import me.rerere.rikkahub.service.widgetAnswer
+import me.rerere.rikkahub.ui.components.richtext.LocalWidgetAnswer
+import me.rerere.rikkahub.ui.components.richtext.LocalInteractiveWidgetEnabled
+import me.rerere.rikkahub.ui.components.richtext.LocalInteractiveWidgetSendPrompt
 import me.rerere.rikkahub.ui.components.ui.ErrorCardsDisplay
 import me.rerere.rikkahub.ui.components.ui.RikkaConfirmDialog
 import me.rerere.rikkahub.ui.context.LocalNavController
@@ -139,7 +176,8 @@ fun ChatPage(
     val scope = rememberCoroutineScope()
 
     val storedSetting by vm.settings.collectAsStateWithLifecycle()
-    val conversation by vm.conversation.collectAsStateWithLifecycle()
+    val storedConversation by vm.conversation.collectAsStateWithLifecycle()
+    val conversation = storedConversation.withEffectiveTime(storedSetting.getAssistantById(storedConversation.assistantId))
     val setting = remember(storedSetting, conversation.assistantId) {
         storedSetting.withDisplayedAssistant(conversation.assistantId)
     }
@@ -181,9 +219,9 @@ fun ChatPage(
         }
     }
 
-    if (!isInitializing && !conversation.compressionTimeModeConfirmed) {
-        InitialCompressionTimeModeDialog(onConfirm = { mode -> vm.saveCompressionTimeMode(mode, true) })
-    }
+    val routeReady = !isInitializing && conversation.id == id
+    val requireCompressionSetup = routeReady &&
+        setting.getAssistantById(conversation.assistantId)?.hasCompleteCompressionFor(conversation) == false
 
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val softwareKeyboardController = LocalSoftwareKeyboardController.current
@@ -207,18 +245,17 @@ fun ChatPage(
         windowAdaptiveInfo.width > windowAdaptiveInfo.height && windowAdaptiveInfo.width >= 1100.dp
 
     val inputState = vm.inputState
-    androidx.compose.runtime.DisposableEffect(inputState, conversation.id) {
-        onDispose { inputState.quotedMessage = null }
+    LaunchedEffect(inputState) {
+        snapshotFlow { inputState.textContent.text.toString() }.collect { inputState.observeWidgetDraft(it) }
     }
-
-    // 初始化输入状态（处理传入的 files 和 text 参数）
-    LaunchedEffect(files, text) {
-        text?.base64Decode()?.let { decodedText ->
-            if (decodedText.isNotEmpty()) {
-                inputState.setMessageText(decodedText)
-            }
+    var textHandled by rememberSaveable(id, text) { mutableStateOf(false) }
+    var filesHandled by rememberSaveable(id, files) { mutableStateOf(false) }
+    LaunchedEffect(inputState, files, text) {
+        if (!textHandled) {
+            text?.base64Decode()?.takeIf { it.isNotEmpty() }?.let { inputState.appendSharedText(it) }
+            textHandled = true
         }
-        if (files.isNotEmpty()) {
+        if (!filesHandled && files.isNotEmpty()) {
             inputState.beginFileImport()
             try {
                 val contentTypes = withContext(Dispatchers.IO) {
@@ -238,6 +275,7 @@ fun ChatPage(
                     }
                 }
                 inputState.messageContent = inputState.messageContent + parts
+                filesHandled = true
             } finally {
                 inputState.finishFileImport()
             }
@@ -250,7 +288,7 @@ fun ChatPage(
     LaunchedEffect(nodeId, conversation.messageNodes.size) {
         if (!vm.chatListInitialized && conversation.messageNodes.isNotEmpty()) {
             if (nodeId == null) {
-                chatListState.requestScrollToItem(conversation.currentMessages.size + 5)
+                chatListState.requestScrollToItem(Int.MAX_VALUE)
             }
             vm.chatListInitialized = true
         }
@@ -271,6 +309,8 @@ fun ChatPage(
                         }
                     ) {
                         ChatPageContent(
+                            chatReady = routeReady && !momentsRoutePending,
+                            requireCompressionSetup = requireCompressionSetup,
                             inputState = inputState,
                             loadingJob = loadingJob,
                             processingStatus = processingStatus,
@@ -309,6 +349,8 @@ fun ChatPage(
                         }
                     ) {
                         ChatPageContent(
+                            chatReady = routeReady && !momentsRoutePending,
+                            requireCompressionSetup = requireCompressionSetup,
                             inputState = inputState,
                             loadingJob = loadingJob,
                             processingStatus = processingStatus,
@@ -384,6 +426,8 @@ fun ChatPage(
 
 @Composable
 private fun ChatPageContent(
+    chatReady: Boolean,
+    requireCompressionSetup: Boolean,
     inputState: ChatInputState,
     loadingJob: Job?,
     processingStatus: String? = null,
@@ -416,13 +460,25 @@ private fun ChatPageContent(
 
     var previewMode by rememberSaveable { mutableStateOf(false) }
     var showCompressedMessages by rememberSaveable(conversation.id) { mutableStateOf(false) }
+    val archive = remember(
+        conversation.id, conversation.compressedMessageNodeIds, showCompressedMessages,
+    ) {
+        if (showCompressedMessages && conversation.hasCompressedMessages) {
+            ArchivedHistory(conversation, vm::historyNodes)
+        } else null
+    }
+    val displayed by remember(archive, conversation) {
+        androidx.compose.runtime.derivedStateOf { archive?.project(conversation) ?: conversation }
+    }
     var summaryEditorVisible by rememberSaveable(conversation.id) { mutableStateOf(false) }
     var voiceCallVisible by rememberSaveable(conversation.id) { mutableStateOf(false) }
     var voiceCallHistoryId by rememberSaveable(conversation.id) { mutableStateOf<String?>(null) }
     var awaitInitialVoiceCallReply by rememberSaveable(conversation.id) { mutableStateOf(false) }
-    var initialVoiceCallAssistantMessageId by rememberSaveable(conversation.id) { mutableStateOf<String?>(null) }
+    var activeCallId by rememberSaveable(conversation.id) { mutableStateOf(Uuid.random().toString()) }
     var initialVoiceCallToolCallId by rememberSaveable(conversation.id) { mutableStateOf<String?>(null) }
     var handledIncomingVoiceCallId by rememberSaveable(conversation.id) { mutableStateOf<String?>(null) }
+    var openMcpTaskId by rememberSaveable(conversation.id) { mutableStateOf<String?>(null) }
+    var pendingMcpTaskDeleteId by rememberSaveable(conversation.id) { mutableStateOf<String?>(null) }
     var pendingVoiceCallDeleteId by rememberSaveable(conversation.id) { mutableStateOf<String?>(null) }
     var anonymousQuestionBoxVisible by rememberSaveable(conversation.id) { mutableStateOf(false) }
     var showImmersiveChatTipDialog by remember { mutableStateOf(false) }
@@ -435,6 +491,10 @@ private fun ChatPageContent(
         }
     }
     val assistant = setting.getAssistantById(conversation.assistantId) ?: setting.getCurrentAssistant()
+    val widgetProviders: ProviderManager = koinInject()
+    val widgetAnswerHandler = remember(setting, assistant, widgetProviders) {
+        { question: String -> widgetAnswer(setting, assistant, widgetProviders, question) }
+    }
     val incomingVoiceCall = conversation.currentMessages
         .pendingIncomingVoiceCall()
         ?.takeUnless { it.toolCallId == handledIncomingVoiceCallId || it.toolCallId == heartbeatAnswerId }
@@ -446,11 +506,13 @@ private fun ChatPageContent(
         val invitationId = heartbeatAnswerId ?: return@LaunchedEffect
         if (!ttsProviderReady) return@LaunchedEffect
         val request = routedVoiceCall ?: return@LaunchedEffect
+        val callId = Uuid.random().toString()
         if (!ttsAvailable) {
             toaster.show(VOICE_CALL_UNAVAILABLE_MESSAGE, type = ToastType.Error)
-        } else if (!voiceCallVisible && vm.acceptHeartbeatVoiceCall(invitationId)) {
+        } else if (!voiceCallVisible && vm.acceptHeartbeatVoiceCall(invitationId, callId)) {
             awaitInitialVoiceCallReply = true
-            initialVoiceCallAssistantMessageId = request.assistantMessageId
+            activeCallId = callId
+            voiceCallHistoryId = null
             initialVoiceCallToolCallId = request.toolCallId
             voiceCallVisible = true
         }
@@ -459,6 +521,16 @@ private fun ChatPageContent(
     val momentsEnabled = assistant.momentsEnabled
     val momentScopeId = conversation.momentScopeId(assistant)
     val anonymousQuestionBoxEnabled = assistant.anonymousQuestionBoxEnabled
+    // The initial empty session already has the route ID before its messages reach this composition.
+    val contentReady = conversation.newConversation || conversation.messageNodes.isNotEmpty()
+    if (chatReady && contentReady && !momentsVisible && !anonymousQuestionBoxVisible && !voiceCallVisible) {
+        val tracker = koinInject<UnreadConversationTracker>()
+        val conversationId = conversation.id
+        LifecycleResumeEffect(tracker, conversationId) {
+            tracker.onConversationVisible(conversationId)
+            onPauseOrDispose { tracker.onConversationHidden(conversationId) }
+        }
+    }
     val anonymousQuestionScopeId = conversation.personaScopeId(assistant)
     val momentAssistantName = conversation.momentPersonaName(assistant)
     val momentsVM: MomentsVM = koinViewModel()
@@ -479,6 +551,39 @@ private fun ChatPageContent(
     val anonymousQuestionUnread = anonymousQuestionBoxEnabled && rawAnonymousQuestionUnread
     val hazeState = rememberHazeState()
     val glassBackdropState = rememberHazeState()
+    val pendingImageJump = remember(conversation.id) { mutableStateOf<MessageQuote?>(null) }
+    var imagePreview by remember(conversation.id, inputState.isEditing()) { mutableStateOf<ImagePreviewRequest?>(null) }
+    var resumed by remember(conversation.id) { mutableStateOf(0) }
+    LifecycleResumeEffect(conversation.id) {
+        resumed++
+        onPauseOrDispose { }
+    }
+    val imageQuotes = ImageQuoteSession(
+        conversation = displayed,
+        refresh = vm.imageQuoteRefresh + resumed,
+        loadHistory = vm::imageQuoteConversation,
+        pendingJump = pendingImageJump,
+        enabled = !inputState.isEditing() && chatReady,
+        openPreview = { imagePreview = it },
+        onSelect = { inputState.chooseChatImage(it) },
+        onContinue = { quote, question ->
+            val lock = setting.usageReminderState.allLocks()[context.packageName]
+            val locked = setting.usageReminderConfig.lockEnabled && lock?.source == "ai_tool" &&
+                lock.targetPackageName == context.packageName && lock.lockedUntilMillis > System.currentTimeMillis()
+            val canSend = inputState.snapshotDraft() == null && inputState.pendingFileImports == 0 &&
+                loadingJob == null && currentChatModel != null && !inputState.isEditing() && !locked
+            inputState.chooseChatImage(quote, question)
+            // Never include an unrelated draft or its attachments in a one-tap follow-up.
+            if (canSend) vm.sendDraft()
+            chatListState.requestScrollToItem(Int.MAX_VALUE)
+        },
+        onReattach = { quote, question ->
+            inputState.reattachRequest = ImageReattachment(quote, question)
+        },
+    )
+    imagePreview?.let { request ->
+        ImageQuotePreview(request, imageQuotes, onDismiss = { imagePreview = null })
+    }
 
     TTSAutoPlay(
         vm = vm,
@@ -507,10 +612,12 @@ private fun ChatPageContent(
             modifier = Modifier.hazeSource(hazeState).hazeSource(glassBackdropState),
             dimWallpaperForDarkMode = true,
         )
+        CompositionLocalProvider(LocalImageQuoteSession provides imageQuotes) {
         Scaffold(
             topBar = {
                 TopBar(
                         settings = setting,
+                        onOpenMcpTaskRecord = { openMcpTaskId = it },
                         conversation = conversation,
                         bigScreen = bigScreen,
                         drawerState = drawerState,
@@ -523,11 +630,7 @@ private fun ChatPageContent(
                             previewMode = !previewMode
                         },
                         onToggleCompressedMessages = {
-                            if (!showCompressedMessages && conversation.hasUnloadedCompressedNodes) {
-                                vm.ensureFullHistoryLoaded()
-                            }
                             showCompressedMessages = !showCompressedMessages
-                            chatListState.requestScrollToItem(Int.MAX_VALUE)
                         },
                         onToggleThinkingAndToolCards = {
                             vm.toggleAssistantChatThinkingAndToolCards(assistant.id)
@@ -552,7 +655,7 @@ private fun ChatPageContent(
                         onOpenVoiceCall = {
                             voiceCallHistoryId = null
                             awaitInitialVoiceCallReply = false
-                            initialVoiceCallAssistantMessageId = null
+                            activeCallId = Uuid.random().toString()
                             initialVoiceCallToolCallId = null
                             voiceCallVisible = true
                         },
@@ -596,17 +699,13 @@ private fun ChatPageContent(
                                 stickers = inputState.pendingStickers,
                                 messageId = inputState.editingMessage!!,
                             )
+                            inputState.clearInput()
                         } else {
-                            vm.handleMessageSend(
-                                content = inputState.getContents(),
-                                quote = inputState.quotedMessage,
-                                stickers = inputState.pendingStickers,
-                            )
+                            vm.sendDraft()
                             scope.launch {
-                                chatListState.requestScrollToItem(conversation.currentMessages.size + 5)
+                                chatListState.requestScrollToItem(Int.MAX_VALUE)
                             }
                         }
-                        inputState.clearInput()
                     },
                     onLongSendClick = {
                         if (inputState.isEditing()) {
@@ -615,18 +714,13 @@ private fun ChatPageContent(
                                 stickers = inputState.pendingStickers,
                                 messageId = inputState.editingMessage!!,
                             )
+                            inputState.clearInput()
                         } else {
-                            vm.handleMessageSend(
-                                content = inputState.getContents(),
-                                answer = false,
-                                quote = inputState.quotedMessage,
-                                stickers = inputState.pendingStickers,
-                            )
+                            vm.sendDraft(answer = false)
                             scope.launch {
-                                chatListState.requestScrollToItem(conversation.currentMessages.size + 5)
+                                chatListState.requestScrollToItem(Int.MAX_VALUE)
                             }
                         }
-                        inputState.clearInput()
                     },
                     onUpdateChatModel = {
                         vm.setChatModel(assistant = setting.getCurrentAssistant(), model = it)
@@ -657,15 +751,9 @@ private fun ChatPageContent(
                             )
                         )
                     },
-                    onCompressContext = { additionalPrompt, targetTokens, keepRecentMessages, autoCompress, triggerTokens ->
-                        vm.handleCompressContext(
-                            additionalPrompt,
-                            targetTokens,
-                            keepRecentMessages,
-                            autoCompress,
-                            triggerTokens,
-                        ).also { job ->
-                            scope.launch {
+                    onSaveCompression = { targetKey, config, asDefault, clearRevision, compressNow ->
+                        vm.saveCompression(assistant.id, targetKey, config, asDefault, clearRevision, compressNow).also { job ->
+                            if (compressNow) scope.launch {
                                 job.join()
                                 if (!job.isCancelled) {
                                     val editingMessage = inputState.editingMessage
@@ -682,11 +770,6 @@ private fun ChatPageContent(
                             }
                         }
                     },
-                    onSaveAutoCompressConfig = {
-                        vm.saveAutoCompressConfig(it)
-                    },
-                    onSaveCompressionContext = vm::saveCompressionContext,
-                    onSaveCompressionTimeMode = vm::saveCompressionTimeMode,
                     onUndoCompression = {
                         vm.undoLastCompression().also { job ->
                             job.invokeOnCompletion { cause ->
@@ -699,7 +782,8 @@ private fun ChatPageContent(
                         }
                     },
                     compressionBusy = vm.cleaningCompressedSummary,
-                    showCompressDialog = showCompressDialog,
+                    showCompressDialog = showCompressDialog || requireCompressionSetup,
+                    requireCompressionSetup = requireCompressionSetup,
                     onShowCompressDialogChange = { showCompressDialog = it },
                     onOpenCompressDialog = {
                         compressSuggestedContextTokens = null
@@ -712,9 +796,23 @@ private fun ChatPageContent(
             },
             containerColor = Color.Transparent,
         ) { innerPadding ->
+            CompositionLocalProvider(
+                LocalWidgetAnswer provides widgetAnswerHandler.takeIf { LocalToolOption.InteractiveWidget in assistant.localTools },
+                LocalInteractiveWidgetEnabled provides (LocalToolOption.InteractiveWidget in assistant.localTools),
+                LocalInteractiveWidgetSendPrompt provides { prompt ->
+                    if (inputState.fillWidgetDraft(prompt)) {
+                        toaster.show("已填入输入框，可修改或点发送")
+                    } else {
+                        toaster.show("请先完成或取消消息编辑")
+                    }
+                },
+            ) {
             ChatList(
                 innerPadding = innerPadding,
-                conversation = conversation.forNormalChatDisplay(routeTargetNodeId),
+                conversation = displayed.forNormalChatDisplay(routeTargetNodeId),
+                live = conversation,
+                archive = archive,
+                historyMatches = vm::historyMatches,
                 state = chatListState,
                 loading = loadingJob != null,
                 processingStatus = processingStatus,
@@ -744,7 +842,7 @@ private fun ChatPageContent(
                 },
                 onForkMessage = {
                     scope.launch {
-                        val fork = vm.forkMessage(message = it)
+                        val fork = vm.forkMessage(message = it) ?: return@launch
                         navigateToChatPage(navController, chatId = fork.id)
                     }
                 },
@@ -753,10 +851,11 @@ private fun ChatPageContent(
                         vm.showDeleteBlockedWhileGeneratingError()
                     } else {
                         val record = it.voiceCallRecord()
-                        if (record?.standalone == true) {
-                            pendingVoiceCallDeleteId = record.callId
-                        } else {
-                            vm.deleteMessage(it)
+                        val task = it.mcpTaskRecord()
+                        when {
+                            task != null -> pendingMcpTaskDeleteId = task.taskId
+                            record?.standalone == true -> pendingVoiceCallDeleteId = record.callId
+                            else -> vm.deleteMessage(it)
                         }
                     }
                 },
@@ -764,11 +863,7 @@ private fun ChatPageContent(
                     vm.updateConversation { latest ->
                         latest.copy(
                             messageNodes = latest.messageNodes.map { node ->
-                                if (node.id == newNode.id) {
-                                    newNode
-                                } else {
-                                    node
-                                }
+                                if (node.id == newNode.id) node.applyDisplayedUpdate(newNode) else node
                             }
                         )
                     }
@@ -802,8 +897,9 @@ private fun ChatPageContent(
                     vm.handleToolAnswer(toolCallId, answer)
                 },
                 onToggleFavorite = { node ->
-                    vm.toggleMessageFavorite(node)
+                    vm.toggleMessageFavorite(node) { archive?.favoriteChanged(node.id, it) }
                 },
+                onOpenMcpTaskRecord = { openMcpTaskId = it },
                 onOpenVoiceCallRecord = { callId ->
                     voiceCallHistoryId = callId
                     voiceCallVisible = true
@@ -812,37 +908,39 @@ private fun ChatPageContent(
                     vm.updateConversation { it.copy(customSystemPrompt = newPrompt) }
                 },
             )
-        }
-        VoiceCallOverlay(
-            visible = voiceCallVisible,
-            historyCallId = voiceCallHistoryId,
-            awaitInitialAssistantReply = awaitInitialVoiceCallReply,
-            initialAssistantMessageId = initialVoiceCallAssistantMessageId,
-            initialVoiceCallToolCallId = initialVoiceCallToolCallId,
-            conversation = conversation,
-            userAvatar = setting.displaySetting.userAvatar,
-            userName = setting.displaySetting.userNickname.ifBlank { "我" },
-            assistantAvatar = assistant.avatar,
-            assistantName = assistant.name.ifBlank { "AI" },
-            loadingJob = loadingJob,
-            hasChatModel = currentChatModel != null,
-            vm = vm,
-            onDismiss = {
-                voiceCallVisible = false
-                voiceCallHistoryId = null
-                awaitInitialVoiceCallReply = false
-                initialVoiceCallAssistantMessageId = null
-                initialVoiceCallToolCallId = null
-            },
-            onVoiceCallClosed = { failureMessage, completion ->
-                vm.reportVoiceCallClosed(initialVoiceCallToolCallId, failureMessage, completion)
-            },
-            onMessageSubmitted = {
-                scope.launch {
-                    chatListState.requestScrollToItem(conversation.currentMessages.size + 5)
-                }
             }
-        )
+        }
+        }
+        key(conversation.id, activeCallId, voiceCallHistoryId) {
+            VoiceCallOverlay(
+                visible = voiceCallVisible,
+                historyCallId = voiceCallHistoryId,
+                awaitInitialAssistantReply = awaitInitialVoiceCallReply,
+                activeCallId = activeCallId,
+                initialVoiceCallToolCallId = initialVoiceCallToolCallId,
+                conversation = conversation,
+                userAvatar = setting.displaySetting.userAvatar,
+                userName = setting.displaySetting.userNickname.ifBlank { "我" },
+                assistantAvatar = assistant.avatar,
+                assistantName = assistant.name.ifBlank { "AI" },
+                loadingJob = loadingJob,
+                hasChatModel = currentChatModel != null,
+                vm = vm,
+                onDismiss = {
+                    voiceCallVisible = false
+                    voiceCallHistoryId = null
+                    awaitInitialVoiceCallReply = false
+                    vm.releaseVoiceCall(activeCallId)
+                    initialVoiceCallToolCallId = null
+                },
+                onVoiceCallClosed = vm::reportVoiceCallClosed,
+                onMessageSubmitted = {
+                    scope.launch {
+                        chatListState.requestScrollToItem(Int.MAX_VALUE)
+                    }
+                }
+            )
+        }
         incomingVoiceCall?.let { request ->
             IncomingVoiceCallOverlay(
                 request = request,
@@ -854,9 +952,11 @@ private fun ChatPageContent(
                 assistantName = assistant.name.ifBlank { "AI" },
                 onAccept = {
                     handledIncomingVoiceCallId = request.toolCallId
-                    if (vm.acceptForegroundChatVoiceCall(request.toolCallId)) {
+                    val callId = Uuid.random().toString()
+                    if (vm.acceptForegroundChatVoiceCall(request.toolCallId, callId)) {
                         awaitInitialVoiceCallReply = true
-                        initialVoiceCallAssistantMessageId = request.assistantMessageId
+                        activeCallId = callId
+                        voiceCallHistoryId = null
                         initialVoiceCallToolCallId = request.toolCallId
                         voiceCallVisible = true
                     }
@@ -945,6 +1045,40 @@ private fun ChatPageContent(
             onDismiss = { anonymousQuestionBoxVisible = false },
         )
     }
+    openMcpTaskId?.let { taskId ->
+        val record = conversation.standaloneMcpTaskRecord(taskId) ?: displayed.standaloneMcpTaskRecord(taskId)
+        if (record == null) {
+            LaunchedEffect(taskId, conversation.hasUnloadedCompressedNodes) {
+                // A reply can outlive its ledger in the visible history after compression.
+                if (conversation.hasUnloadedCompressedNodes && vm.loadCompressedHistory()) return@LaunchedEffect
+                openMcpTaskId = null
+                toaster.show(context.getString(R.string.mcp_task_unavailable))
+            }
+        } else {
+            val compressing by vm.compressingMcpTasks.collectAsStateWithLifecycle()
+            McpTaskRecordSheet(
+                record = record,
+                compressing = taskId in compressing,
+                onFinish = { vm.finishMcpTaskRecord(taskId) },
+                onOrganize = vm::compressMcpTaskRecord,
+                onSave = { summary, complete -> vm.updateMcpTaskRecordSummary(taskId, summary, complete) },
+                onDismiss = { openMcpTaskId = null },
+            )
+        }
+    }
+    RikkaConfirmDialog(
+        show = pendingMcpTaskDeleteId != null,
+        title = "删除后台任务记录？",
+        confirmText = stringResource(R.string.delete),
+        dismissText = stringResource(R.string.cancel),
+        onConfirm = {
+            if (loadingJob != null) vm.showDeleteBlockedWhileGeneratingError()
+            else pendingMcpTaskDeleteId?.let(vm::deleteMcpTaskRecord)
+            pendingMcpTaskDeleteId = null
+        },
+        onDismiss = { pendingMcpTaskDeleteId = null },
+        text = { Text("这张卡片里的账单、过程记忆和动作记录将一并删除，无法撤销。") },
+    )
     RikkaConfirmDialog(
         show = pendingVoiceCallDeleteId != null,
         title = "是否删除",
@@ -960,8 +1094,52 @@ private fun ChatPageContent(
 }
 
 @Composable
+private fun McpTaskStatus(tasks: List<McpTaskRecord>, onOpen: (String) -> Unit) {
+    if (tasks.isEmpty()) return
+    var expanded by remember { mutableStateOf(false) }
+    val pulse = rememberInfiniteTransition(label = "task status").animateFloat(
+        initialValue = 0.52f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(950), RepeatMode.Reverse),
+        label = "running",
+    )
+    val colors = MaterialTheme.colorScheme
+    val green = if (colors.surface.luminance() > 0.5f) Color(0xFF146735) else Color(0xFF92E8A3)
+    val description = stringResource(R.string.mcp_task_running, tasks.size)
+    Box {
+        Surface(
+            onClick = { if (tasks.size == 1) onOpen(tasks.single().taskId) else expanded = true },
+            shape = CircleShape,
+            color = green.copy(alpha = 0.12f),
+            modifier = Modifier.semantics { contentDescription = description },
+        ) {
+            Row(
+                Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.size(8.dp).graphicsLayer { alpha = pulse.value }.background(green, CircleShape))
+                Text(stringResource(R.string.mcp_task_count, tasks.size), style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1, color = colors.onSurface)
+            }
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            tasks.forEach { task ->
+                DropdownMenuItem(
+                    text = { Text(task.mcpTaskTitle(), maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                    onClick = {
+                        expanded = false
+                        onOpen(task.taskId)
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun TopBar(
     settings: Settings,
+    onOpenMcpTaskRecord: (String) -> Unit,
     conversation: Conversation,
     drawerState: DrawerState,
     bigScreen: Boolean,
@@ -1052,13 +1230,7 @@ private fun TopBar(
 
         conversation.compressedSummary?.takeIf { it.isNotBlank() }?.let { summary ->
             val autoCompressConfig = settings.getAssistantById(conversation.assistantId)
-                ?.let { assistant ->
-                    if (assistant.allowConversationSystemPrompt) {
-                        conversation.autoCompressConfig
-                    } else {
-                        assistant.autoCompressConfig
-                    }
-                }
+                ?.compressionFor(conversation)
             add {
                 key(conversation.id) {
                     ConversationSummaryButton(
@@ -1101,49 +1273,68 @@ private fun TopBar(
     TopAppBar(
         colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
         navigationIcon = {
-            if (!bigScreen) {
-                IconButton(
-                    onClick = {
-                        scope.launch { drawerState.open() }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (!bigScreen) {
+                    IconButton(
+                        onClick = {
+                            scope.launch { drawerState.open() }
+                        }
+                    ) {
+                        val tracker = koinInject<UnreadConversationTracker>()
+                        val unreadIds by tracker.unreadConversationIds.collectAsStateWithLifecycle()
+                        Box {
+                            Icon(HugeIcons.Menu03, "Messages")
+                            if (unreadIds.any { it != conversation.id }) {
+                                UnreadConversationDot(Modifier.align(Alignment.TopEnd).offset(x = 3.dp, y = (-3).dp))
+                            }
+                        }
                     }
-                ) {
-                    Icon(HugeIcons.Menu03, "Messages")
                 }
             }
         },
         title = {
             val editTitleWarning = stringResource(R.string.chat_page_edit_title_warning)
-            Surface(
-                onClick = {
-                    if (conversation.messageNodes.isNotEmpty()) {
-                        titleState.open(conversation.title)
-                    } else {
-                        toaster.show(editTitleWarning, type = ToastType.Warning)
-                    }
-                },
-                color = Color.Transparent,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Column {
-                    val assistant = settings.getCurrentAssistant()
-                    val model = settings.getCurrentChatModel()
-                    val provider = model?.findProvider(providers = settings.providers, checkOverwrite = false)
-                    Text(
-                        text = conversation.title.ifBlank { stringResource(R.string.chat_page_new_chat) },
-                        maxLines = 1,
-                        style = MaterialTheme.typography.bodyMedium,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (model != null && provider != null) {
+                Surface(
+                    modifier = Modifier.weight(1f, fill = false),
+                    onClick = {
+                        if (conversation.messageNodes.isNotEmpty()) {
+                            titleState.open(conversation.title)
+                        } else {
+                            toaster.show(editTitleWarning, type = ToastType.Warning)
+                        }
+                    },
+                    color = Color.Transparent,
+                ) {
+                    Column {
+                        val assistant = settings.getCurrentAssistant()
+                        val model = settings.getCurrentChatModel()
+                        val provider = model?.findProvider(providers = settings.providers, checkOverwrite = false)
                         Text(
-                            text = "${assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) }} / ${model.displayName} (${provider.name})",
-                            overflow = TextOverflow.Ellipsis,
+                            text = conversation.title.ifBlank { stringResource(R.string.chat_page_new_chat) },
                             maxLines = 1,
-                            color = LocalContentColor.current.copy(0.65f),
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 8.sp,
-                            )
+                            style = MaterialTheme.typography.bodyMedium,
+                            overflow = TextOverflow.Ellipsis,
                         )
+                        if (model != null && provider != null) {
+                            Text(
+                                text = "${assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) }} / ${model.displayName} (${provider.name})",
+                                overflow = TextOverflow.Ellipsis,
+                                maxLines = 1,
+                                color = LocalContentColor.current.copy(0.65f),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 8.sp,
+                                )
+                            )
+                        }
                     }
+                }
+                key(conversation.id) {
+                    val tasks = remember(conversation.messageNodes) { conversation.activeMcpTaskRecords() }
+                    McpTaskStatus(tasks, onOpenMcpTaskRecord)
                 }
             }
         },

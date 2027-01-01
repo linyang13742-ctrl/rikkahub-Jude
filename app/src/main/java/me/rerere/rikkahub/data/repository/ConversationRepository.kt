@@ -24,7 +24,10 @@ import me.rerere.rikkahub.data.db.entity.RecycleBinEntry
 import me.rerere.rikkahub.data.db.entity.RecycleBinKind
 import me.rerere.rikkahub.data.db.entity.TrashedConversation
 import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.data.mcp.mcpTaskRecord
+import me.rerere.rikkahub.data.mcp.mcpTaskReplySource
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.gapsFromStoredIndices
 import me.rerere.rikkahub.data.model.CompressionTimeMode
 import me.rerere.rikkahub.data.model.CompressionUndoSnapshot
 import me.rerere.rikkahub.data.model.MessageNode
@@ -48,14 +51,36 @@ class ConversationRepository(
         private const val NODE_DELETE_BATCH_SIZE = 900
     }
 
-    suspend fun getRecentConversations(assistantId: Uuid, limit: Int = 10): List<Conversation> {
-        return conversationDAO.getRecentConversationsOfAssistant(
-            assistantId = assistantId.toString(),
-            limit = limit
-        ).map { entity ->
-            val nodes = loadMessageNodes(entity.id)
-            conversationEntityToConversation(entity, nodes.nodes)
-        }
+    internal fun observeConversationOwner(id: Uuid): Flow<Uuid?> =
+        conversationDAO.observeOwner(id.toString()).map { it?.let(Uuid::parseOrNull) }
+
+    internal suspend fun conversationOwner(id: Uuid): Uuid? =
+        conversationDAO.ownerOf(id.toString())?.let { Uuid.parseOrNull(it) }
+
+    internal suspend fun latestUpdatedConversationId(owners: Set<Uuid>): Uuid? =
+        if (owners.isEmpty()) null else conversationDAO.latestUpdatedId(owners.map { it.toString() })
+            ?.let { Uuid.parseOrNull(it) }
+
+    internal suspend fun getRecentConversationSummaries(assistantId: Uuid, limit: Int): List<Conversation> =
+        conversationDAO.recentSummaries(assistantId.toString(), limit).map(::conversationSummaryToConversation)
+
+    internal suspend fun getMostRecentConversationId(assistantId: Uuid): Uuid? =
+        conversationDAO.mostRecentId(assistantId.toString())?.let { Uuid.parse(it) }
+
+    internal suspend fun getInferenceConversation(id: Uuid): Conversation? =
+        getPersistedConversationVisibleOnly(id)?.first
+
+    internal suspend fun getLastConversationMessage(
+        id: Uuid,
+        predicate: (UIMessage) -> Boolean = { true },
+    ): UIMessage? = database.withTransaction { messageNodeDAO.lastChatMessage(id.toString(), predicate) }
+
+    internal suspend fun hasTaskRecord(id: Uuid, taskId: String): Boolean =
+        messageNodeDAO.taskNode(id.toString(), taskId) != null
+
+    internal suspend fun pollingState(id: Uuid, taskId: String): PollingState? = database.withTransaction {
+        val owner = conversationOwner(id) ?: return@withTransaction null
+        messageNodeDAO.readPollingState(id.toString(), owner, taskId)
     }
 
     fun getConversationsOfAssistant(assistantId: Uuid): Flow<List<Conversation>> {
@@ -214,10 +239,10 @@ class ConversationRepository(
         } else null
     }
 
-    internal suspend fun getPersistedConversation(uuid: Uuid): Pair<Conversation, PersistedConversationNodes?>? =
+    internal suspend fun getPersistedConversation(uuid: Uuid, stats: HistoryReadStats? = null): Pair<Conversation, PersistedConversationNodes?>? =
         database.withTransaction {
-            val entity = conversationDAO.getConversationById(uuid.toString()) ?: return@withTransaction null
-            val stored = loadMessageNodes(entity.id)
+            val entity = stats.query { conversationDAO.getConversationById(uuid.toString()) } ?: return@withTransaction null
+            val stored = loadMessageNodes(entity.id, stats)
             val conversation = conversationEntityToConversation(entity, stored.nodes)
             val baseline = persistedNodes(conversation).takeIf {
                 stored.hasCanonicalOrder && conversation.messageNodes.size == stored.nodes.size
@@ -227,47 +252,67 @@ class ConversationRepository(
 
     internal suspend fun getPersistedConversationVisibleOnly(
         uuid: Uuid,
-        lazyThreshold: Int = 20,
+        lazyThreshold: Int = 0,
+        stats: HistoryReadStats? = null,
     ): Pair<Conversation, PersistedConversationNodes?>? = database.withTransaction {
-        val entity = conversationDAO.getConversationById(uuid.toString()) ?: return@withTransaction null
+        val entity = stats.query { conversationDAO.getConversationById(uuid.toString()) } ?: return@withTransaction null
         val compressedIds = runCatching {
             JsonInstant.decodeFromString<Set<Uuid>>(entity.compressedMessageNodeIds)
         }.getOrDefault(emptySet())
         if (compressedIds.size <= lazyThreshold) {
-            return@withTransaction getPersistedConversation(uuid)
+            return@withTransaction getPersistedConversation(uuid, stats)
         }
-        val meta = messageNodeDAO.getNodeMetaOfConversation(entity.id)
-        val visibleMeta = meta.filter { row ->
-            val nodeId = runCatching { Uuid.parse(row.id) }.getOrNull()
-            nodeId == null || nodeId !in compressedIds
-        }
+        val meta = stats.query { messageNodeDAO.getNodeMetaOfConversation(entity.id) }
+        val history = visibleHistory(meta, compressedIds) ?: return@withTransaction getPersistedConversation(uuid, stats)
+        val visibleMeta = history.rows
         val unloadedCount = meta.size - visibleMeta.size
-        if (unloadedCount <= 0 || visibleMeta.isEmpty()) {
-            return@withTransaction getPersistedConversation(uuid)
-        }
-        val favoriteNodeIds = favoriteDAO
-            .getFavoriteNodeIdsOfConversation(entity.id)
-            .mapNotNull { runCatching { Uuid.parse(it) }.getOrNull() }
-            .toSet()
-        val indexById = visibleMeta.associate { it.id to it.nodeIndex }
-        val visibleNodes = visibleMeta.map { it.id }.chunked(250).flatMap { batch ->
-            messageNodeDAO.getNodesByIds(entity.id, batch)
-        }.sortedBy { indexById[it.id] ?: it.nodeIndex }.map { entityNode ->
-            val nodeId = Uuid.parse(entityNode.id)
-            MessageNode(
-                id = nodeId,
-                messages = JsonInstant.decodeFromString<List<UIMessage>>(entityNode.messages),
-                selectIndex = entityNode.selectIndex,
-                isFavorite = favoriteNodeIds.contains(nodeId),
-            )
-        }
+        val visibleNodes = loadSelectedNodes(entity.id, visibleMeta.map { it.id }, stats)
+        if (visibleNodes.size != visibleMeta.size) return@withTransaction getPersistedConversation(uuid, stats)
         val conversation = conversationEntityToConversation(
             entity,
             visibleNodes,
             hasUnloadedCompressedNodes = true,
             unloadedCompressedNodeCount = unloadedCount,
         )
-        conversation to null
+        if (conversation.messageNodes.size != visibleMeta.size) return@withTransaction getPersistedConversation(uuid, stats)
+        val indices = visibleMeta.map { it.nodeIndex }
+        val missingTail = hiddenLastTurn(visibleNodes, indices, meta.size) {
+            messageNodeDAO.lastChatMessage(entity.id) { true }
+        }
+        conversation.copy(
+            unloadedGapsBefore = conversation.messageNodes.gapsFromStoredIndices(indices),
+            unloadedReplyPositions = history.archivedReplies,
+            storedNodeOrder = meta.map { Uuid.parse(it.id) },
+            unloadedTailPosition = visibleNodes.size,
+            unloadedLastTurn = missingTail,
+        ) to PersistedConversationNodes(conversation.messageNodes, replacementToken, indices)
+    }
+
+    internal suspend fun searchHistoryNodeIds(id: Uuid, keyword: String): List<Uuid>? =
+        messageFtsManager.historyNodeIds(id.toString(), keyword)?.mapNotNull { Uuid.parseOrNull(it) }
+
+    // Returned pages are detached from the live session and its persistence baseline.
+    internal suspend fun getHistoryNodes(id: Uuid, nodeIds: List<Uuid>): List<MessageNode> =
+        if (nodeIds.isEmpty()) emptyList() else database.withTransaction {
+            loadSelectedNodes(id.toString(), nodeIds.distinct().map { it.toString() })
+        }
+
+    private suspend fun loadSelectedNodes(id: String, ids: List<String>, stats: HistoryReadStats? = null): List<MessageNode> {
+        val favorites = stats.query { favoriteDAO.getFavoriteNodeIdsOfConversation(id).toHashSet() }
+        val nodes = ArrayList<MessageNode>(ids.size)
+        for (batch in ids.chunked(128)) {
+            val rows = stats.query { messageNodeDAO.getNodesByIds(id, batch) }.associateBy { it.id }
+            for (key in batch) {
+                val row = rows[key] ?: continue
+                nodes.add(MessageNode(
+                    id = Uuid.parse(row.id),
+                    messages = stats.decodeMessages(row.messages),
+                    selectIndex = row.selectIndex,
+                    isFavorite = key in favorites,
+                ))
+            }
+        }
+        return nodes
     }
 
     suspend fun existsConversationById(uuid: Uuid): Boolean {
@@ -276,6 +321,7 @@ class ConversationRepository(
 
     internal suspend fun insertConversation(conversation: Conversation): PersistedConversationNodes =
         database.withTransaction {
+            check(!conversation.hasUnloadedCompressedNodes)
             conversationDAO.insert(
                 conversationToConversationEntity(conversation)
             )
@@ -358,7 +404,8 @@ class ConversationRepository(
         baseline: PersistedConversationNodes?,
     ) {
         val conversationId = conversation.id.toString()
-        val plan = if (baseline != null && baseline.replacementToken === replacementToken) {
+        check(!conversation.hasUnloadedCompressedNodes)
+        val plan = if (baseline != null && baseline.visibleIndices == null && baseline.replacementToken === replacementToken) {
             createMessageNodeSyncPlan(baseline.nodes, conversation.messageNodes) { index, node ->
                 messageNodeToEntity(conversationId, index, node)
             }
@@ -384,18 +431,66 @@ class ConversationRepository(
         )
     }
 
+    // Only update known visible rows or add new tail rows. Hidden rows never enter a deletion diff.
+    internal suspend fun saveVisibleChanges(
+        conversation: Conversation,
+        baseline: PersistedConversationNodes,
+    ): PersistedConversationNodes = database.withTransaction {
+        val indices = checkNotNull(baseline.visibleIndices)
+        val nodes = conversation.messageNodes
+        val id = conversation.id.toString()
+        check(conversation.hasUnloadedCompressedNodes && baseline.replacementToken === replacementToken)
+        check(indices.size == baseline.nodes.size && nodes.size >= indices.size)
+        check(conversationDAO.existsById(id))
+        val updates = mutableListOf<MessageNodeEntity>()
+        val inserts = mutableListOf<MessageNodeEntity>()
+        nodes.forEachIndexed { index, node ->
+            if (index < indices.size) {
+                val previous = baseline.nodes[index]
+                check(node.id == previous.id)
+                if (node !== previous && node != previous) {
+                    updates += messageNodeToEntity(id, indices[index], node)
+                }
+            } else {
+                inserts += messageNodeToEntity(id, conversation.storedNodeIndex(index), node)
+            }
+        }
+        conversationDAO.update(conversationMetadataEntity(conversation))
+        if (updates.isNotEmpty()) messageNodeDAO.updateAll(updates)
+        if (inserts.isNotEmpty()) messageNodeDAO.insertNewAll(inserts)
+        if (updates.isNotEmpty() || inserts.isNotEmpty()) {
+            messageFtsManager.enqueueUpdate(
+                id, MessageFtsChanges(
+                    added = inserts.mapTo(mutableSetOf(), MessageNodeEntity::id),
+                    touched = updates.mapTo(mutableSetOf(), MessageNodeEntity::id),
+                ),
+            )
+        }
+        baseline.copy(nodes = nodes, visibleIndices = indices + inserts.map { it.nodeIndex })
+    }
+
     internal suspend fun appendMessageNode(
         conversation: Conversation,
         node: MessageNode,
         baseline: PersistedConversationNodes,
     ): PersistedConversationNodes = database.withTransaction {
+        val indices = baseline.visibleIndices
+        check(conversation.hasUnloadedCompressedNodes == (indices != null))
         if (baseline.replacementToken === replacementToken) {
             val conversationId = conversation.id.toString()
-            val entity = messageNodeToEntity(conversationId, conversation.messageNodes.lastIndex, node)
+            val tail = conversation.storedNodeIndex(conversation.messageNodes.lastIndex)
+            val entity = messageNodeToEntity(conversationId, tail, node)
+            if (indices != null) {
+                check(indices.size == conversation.messageNodes.lastIndex && conversationDAO.existsById(conversationId))
+            }
             conversationDAO.update(conversationMetadataEntity(conversation))
             messageNodeDAO.insertNewAll(listOf(entity))
             messageFtsManager.enqueueUpdate(conversationId, MessageFtsChanges(added = setOf(entity.id)))
+            if (indices != null) {
+                return@withTransaction baseline.copy(nodes = conversation.messageNodes, visibleIndices = indices + tail)
+            }
         } else {
+            check(indices == null)
             updateConversationInTransaction(conversation, baseline = null)
         }
         persistedNodes(conversation)
@@ -578,9 +673,9 @@ class ConversationRepository(
         )
     }
 
-    private suspend fun loadMessageNodes(conversationId: String): LoadedMessageNodes {
-        val favoriteNodeIds = favoriteDAO
-            .getFavoriteNodeIdsOfConversation(conversationId)
+    private suspend fun loadMessageNodes(conversationId: String, stats: HistoryReadStats? = null): LoadedMessageNodes {
+        stats?.let { it.fullLoads++ }
+        val favoriteNodeIds = stats.query { favoriteDAO.getFavoriteNodeIdsOfConversation(conversationId) }
             .mapNotNull { runCatching { Uuid.parse(it) }.getOrNull() }
             .toSet()
 
@@ -591,11 +686,11 @@ class ConversationRepository(
             val pageSize = 64
             while (true) {
                 // A partial conversation must never reach the full-replacement save path.
-                val page = messageNodeDAO.getNodesOfConversationPaged(conversationId, pageSize, offset)
+                val page = stats.query { messageNodeDAO.getNodesOfConversationPaged(conversationId, pageSize, offset) }
                 if (page.isEmpty()) break
                 page.forEach { entity ->
                     if (entity.nodeIndex != nodes.size) hasCanonicalOrder = false
-                    val messages = JsonInstant.decodeFromString<List<UIMessage>>(entity.messages)
+                    val messages = stats.decodeMessages(entity.messages)
                     val nodeId = Uuid.parse(entity.id)
                     nodes.add(
                         MessageNode(
@@ -627,13 +722,24 @@ class ConversationRepository(
             nodeIndex = index,
             messages = JsonInstant.encodeToString(node.messages),
             selectIndex = node.selectIndex,
+            mcpTaskId = node.messages.getOrNull(node.selectIndex)?.mcpTaskRecord()?.taskId,
+            mcpReplyTaskId = node.messages.getOrNull(node.selectIndex)?.mcpTaskReplySource()?.taskId,
         )
     }
 }
 
 private data class LoadedMessageNodes(val nodes: List<MessageNode>, val hasCanonicalOrder: Boolean)
 
-internal data class PersistedConversationNodes(val nodes: List<MessageNode>, val replacementToken: Any)
+// Only new tail rows have all hidden rows before them. Existing rows use the original DAO indices.
+internal fun Conversation.storedNodeIndex(visibleTailIndex: Int): Int =
+    visibleTailIndex + unloadedCompressedNodeCount
+
+internal data class PersistedConversationNodes(
+    val nodes: List<MessageNode>,
+    val replacementToken: Any,
+    // Null means all rows are loaded. Compressed rows may be interleaved with visible ones.
+    val visibleIndices: List<Int>? = null,
+)
 
 /**
  * 轻量级的会话查询结果，不包含 nodes 和 suggestions 字段
@@ -651,3 +757,18 @@ data class ConversationPageResult(
     val items: List<Conversation>,
     val nextOffset: Int?,
 )
+
+private inline fun <T> HistoryReadStats?.query(load: () -> T): T {
+    if (this == null) return load()
+    val start = android.os.SystemClock.elapsedRealtimeNanos()
+    return load().also { dbNanos += android.os.SystemClock.elapsedRealtimeNanos() - start }
+}
+
+private fun HistoryReadStats?.decodeMessages(json: String): List<UIMessage> {
+    if (this == null) return JsonInstant.decodeFromString(json)
+    val start = android.os.SystemClock.elapsedRealtimeNanos()
+    return JsonInstant.decodeFromString<List<UIMessage>>(json).also {
+        decodeNanos += android.os.SystemClock.elapsedRealtimeNanos() - start
+        rows++
+    }
+}

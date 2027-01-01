@@ -1,6 +1,9 @@
 package me.rerere.rikkahub.data.ai.tools
 
 import kotlinx.coroutines.flow.first
+import kotlinx.serialization.json.JsonObject
+import me.rerere.rikkahub.data.ai.mcp.availableMcpTools
+import me.rerere.rikkahub.data.ai.tools.runtime.*
 import android.graphics.BitmapFactory
 import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.BuiltInTools
@@ -21,6 +24,7 @@ import me.rerere.rikkahub.data.files.SkillManager
 import me.rerere.rikkahub.data.images.ChatPhotoAspectRatioCache
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.messagesForGeneration
 import me.rerere.rikkahub.data.model.momentScopeId
 import me.rerere.rikkahub.data.model.momentPersonaName
 import me.rerere.rikkahub.data.model.personaScopeId
@@ -45,14 +49,22 @@ internal fun chatImageUrlsNewestFirst(messages: List<UIMessage>): List<String> =
 }
 
 internal fun chatImageReferenceMessages(
-    conversationMessages: List<UIMessage>,
+    live: Conversation,
+    request: List<UIMessage>,
     toolStepMessages: List<UIMessage>,
 ): List<UIMessage> {
-    val originalIds = conversationMessages.mapTo(hashSetOf()) { it.id }
+    // Regeneration may start in the middle of a chat. An image must be in both
+    // the original request and the still-visible history, or new in this very step.
+    val requestIds = request.mapTo(hashSetOf()) { it.id }
+    val visible = live.messagesForGeneration()
+    val hiddenIds = live.messageNodes.asSequence()
+        .filter { it.id in live.compressedMessageNodeIds }
+        .flatMap { it.messages.asSequence() }.map { it.id }.toHashSet()
     val stepById = toolStepMessages.associateBy { it.id }
-    // The tool step owns fresh output, while the full conversation supplies compressed history.
-    return conversationMessages.map { stepById[it.id] ?: it } +
-        toolStepMessages.filterNot { it.id in originalIds }
+    val history = visible.filter { it.id in requestIds }.map { stepById[it.id] ?: it }
+    return history + toolStepMessages.filter {
+        it.id !in requestIds && it.id !in hiddenIds && it.role == me.rerere.ai.core.MessageRole.ASSISTANT
+    }
 }
 
 class ChatToolFactory(
@@ -70,20 +82,26 @@ class ChatToolFactory(
         conversation: Conversation,
         voiceCallActive: Boolean = false,
         legacyToolNames: Set<String> = emptySet(),
-        readChatMessages: () -> List<UIMessage> = { conversation.currentMessages },
+        backgroundMcp: Boolean = false,
+        imageRecall: ChatImageRecall? = null,
+        readChatMessages: () -> List<UIMessage> = { conversation.messagesForGeneration() },
     ): List<Tool> {
         val tts = settings.getSelectedTTSProvider()
         val options = assistant.localTools.filterNot { it == LocalToolOption.Tts && tts == null }
-        return createTools(
+        val tools = createTools(
             settings, assistant, model, options, settings.usageReminderConfig.lockEnabled, tts != null,
             momentsPostTarget = if (assistant.momentsEnabled) MomentsPostTarget(
                 conversation.momentScopeId(assistant), conversation.id, conversation.momentPersonaName(assistant),
             ) else null,
             anonymousQuestionScopeId = conversation.personaScopeId(assistant).takeIf { assistant.anonymousQuestionBoxEnabled },
-            includeBuildTools = true, buildToolAssistantId = assistant.id, enabledSkills = assistant.enabledSkills,
+            includeBuildTools = true, buildToolAssistantId = assistant.id, buildToolConversationId = conversation.id,
+            enabledSkills = assistant.enabledSkills,
             ttsVoiceDirectorGuidance = tts.effectiveVoiceWorldbook(), voiceCallActive = voiceCallActive, legacyToolNames = legacyToolNames,
+            backgroundMcp = backgroundMcp,
+            activationConversationId = conversation.id,
             readChatImageUrls = { chatImageUrlsNewestFirst(readChatMessages()) },
         )
+        return if (imageRecall == null || voiceCallActive || backgroundMcp) tools else tools + imageRecall.tools()
     }
 
     fun createTools(
@@ -98,9 +116,12 @@ class ChatToolFactory(
         includeBuildTools: Boolean,
         buildToolAssistantId: Uuid?,
         enabledSkills: Set<String>,
+        buildToolConversationId: Uuid? = null,
         ttsVoiceDirectorGuidance: String? = null,
         voiceCallActive: Boolean = false,
         legacyToolNames: Set<String> = emptySet(),
+        backgroundMcp: Boolean = false,
+        activationConversationId: Uuid? = null,
         readChatImageUrls: () -> List<String> = { emptyList() },
     ): List<Tool> {
         val imageGenerationTool = createImageGenerationTool(
@@ -130,6 +151,7 @@ class ChatToolFactory(
             anonymousQuestionScopeId = anonymousQuestionScopeId,
             includeBuildTools = includeBuildTools,
             buildToolAssistantId = buildToolAssistantId,
+            buildToolConversationId = buildToolConversationId,
             ttsVoiceDirectorGuidance = ttsVoiceDirectorGuidance,
             allowMomentImageGeneration = momentsPostTarget != null,
             generateMomentImage = if (momentsPostTarget != null) {
@@ -155,17 +177,85 @@ class ChatToolFactory(
             emptyList()
         }
         val mcpTools = buildMcpTools(mcpManager.getAllAvailableTools(settings, assistant), legacyToolNames) { serverId, name, args ->
-            mcpManager.callTool(serverId, name, args)
+            if (backgroundMcp) {
+                // Recheck current authorization inside the connection lock, including after reconnect.
+                mcpManager.callToolWithMeta(
+                    serverId, name, args, suppressContentLogs = true, backgroundAssistantId = assistant.id,
+                ).parts
+            } else {
+                mcpManager.callTool(serverId, name, args, activationConversationId = activationConversationId)
+            }
         }
-        return ToolCatalog.assembleChatTools(
+        val assembled = ToolCatalog.assembleChatTools(
             imageGenerationTool = imageGenerationTool,
             searchTools = searchTools,
             configuredLocalTools = configuredLocalTools,
             allowedLocalNames = allowedLocalNames,
             skillTools = skillTools,
             mcpTools = mcpTools,
-            voiceCallActive = voiceCallActive,
+            voiceCallActive = false,
         )
+        return if (voiceCallActive) VoiceDefinitions(assembled,
+            configuredLocalTools.map { it.name }.toSet() - allowedLocalNames + imageGenerationTool.name)
+        else assembled
+    }
+
+    internal fun createPollingTools(
+        settings: Settings,
+        assistant: Assistant,
+        model: Model,
+        conversation: Conversation,
+        options: ToolRuntimeOptions,
+        call: suspend (Uuid, String, JsonObject) -> List<UIMessagePart>,
+    ): List<Tool> {
+        val definitions = createConversationTools(
+            settings, assistant,
+            model,
+            conversation, backgroundMcp = true,
+        )
+        return pollingDefinitions(definitions, pollingTools(settings, assistant, options, call))
+    }
+
+    private class VoiceDefinitions(
+        val definitions: List<Tool>,
+        val unavailable: Set<String>,
+    ) : List<Tool> by definitions
+
+    internal companion object {
+        // Keep normal schemas and prompts, but never retain foreground execution closures.
+        fun pollingDefinitions(definitions: List<Tool>, permitted: List<Tool>): List<Tool> {
+            val delegates = permitted.associateBy { it.name }
+            return definitions.map { definition ->
+                definition.copy(execute = delegates[definition.name]?.execute
+                    ?: { error("Tool unavailable during polling") })
+            }
+        }
+
+        fun pollingTools(
+            settings: Settings,
+            assistant: Assistant,
+            options: ToolRuntimeOptions,
+            call: suspend (Uuid, String, JsonObject) -> List<UIMessagePart>,
+        ): List<Tool> {
+            require(options.scope == ExecutionScope.MCP_POLLING && options.pollTarget != null)
+            return buildMcpTools(availableMcpTools(settings, assistant).filterNot { (server, tool) ->
+                tool.needsApproval || options.pollTarget == (server.toString() to tool.name)
+            }, execute = call)
+        }
+
+        fun runtime(
+            settings: Settings, assistant: Assistant, tools: List<Tool>, options: ToolRuntimeOptions,
+            catalog: ToolCatalog, builtInCount: Int,
+        ): ToolRuntimeSession {
+            val effective = if (tools is VoiceDefinitions) options.copy(
+                scope = ExecutionScope.VOICE_CALL, unavailableInVoice = tools.unavailable,
+            ) else options
+            val available = tools.filterNot { it.name == "memory_tool" || it.name == EMERGENT_MEMORY_TOOL_NAME }
+                .filter { effective.scope == ExecutionScope.VOICE_CALL || effective.scope == ExecutionScope.MCP_POLLING ||
+                    effective.scope == ExecutionScope.NORMAL || ToolPolicy.allowed(it, effective) }
+            val plan = catalog.createPlan(settings, assistant, available, available.size + builtInCount)
+            return ToolRuntimeSession(plan, effective)
+        }
     }
 
     private fun createMomentImageGenerator(

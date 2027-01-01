@@ -35,6 +35,9 @@ import me.rerere.ai.provider.supportsReasoning
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.providers.AssistantTurnProtocol
+import me.rerere.ai.provider.providers.SendProvider
+import me.rerere.ai.provider.providers.prepareGenerationRequest
+import me.rerere.ai.provider.providers.withRequestSendTiming
 import me.rerere.ai.provider.providers.PartGroup
 import me.rerere.ai.provider.providers.isGeminiOpenAiEndpoint
 import me.rerere.ai.provider.providers.groupPartsByToolBoundary
@@ -54,6 +57,8 @@ import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.decodeAudioFileToWavBytes
 import me.rerere.ai.util.encodeAudioBase64
 import me.rerere.ai.util.encodeBase64
+import me.rerere.common.android.recordToolImages
+import me.rerere.ai.util.encodeMedia
 import me.rerere.ai.util.json
 import me.rerere.ai.util.mergeCustomBody
 import java.io.IOException
@@ -66,17 +71,14 @@ import me.rerere.ai.util.recordProviderFailure
 import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.toHeaders
 import me.rerere.common.http.await
-import me.rerere.common.http.withoutAutomaticReplay
 import me.rerere.common.http.jsonArrayOrNull
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.common.http.jsonPrimitiveOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import me.rerere.common.http.suppressContentLogs
 import me.rerere.common.http.privateRequestFailure
-import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
@@ -86,31 +88,37 @@ import kotlin.time.Clock
 private const val TAG = "ChatCompletionsAPI"
 
 class ChatCompletionsAPI(
-    private val client: OkHttpClient,
+    client: OkHttpClient,
     keyRoulette: KeyRoulette,
     codexTokenProvider: OpenAICodexTokenProvider? = null,
 ) : OpenAIImpl {
+    private val client = client.withRequestSendTiming()
     private val authenticator = OpenAIRequestAuthenticator(keyRoulette, codexTokenProvider)
+
+    private suspend fun prepareRequest(
+        providerSetting: ProviderSetting.OpenAI,
+        messages: List<UIMessage>,
+        params: TextGenerationParams,
+        stream: Boolean,
+    ) = prepareGenerationRequest(SendProvider.OPENAI_CHAT_COMPLETIONS, params, payload = {
+        buildChatCompletionRequest(messages, params, providerSetting, stream)
+    }) { body ->
+        val builder = Request.Builder()
+            .url("${providerSetting.baseUrl}${providerSetting.chatCompletionsPath}")
+            .headers(params.customHeaders.toHeaders())
+            .suppressContentLogs(params.suppressContentLogs)
+            .post(body)
+            .apply { if (stream) addHeader("Content-Type", "application/json") }
+            .configureReferHeaders(providerSetting.baseUrl)
+        authenticate { authenticator.authenticate(builder, providerSetting).build() }
+    }
 
     override suspend fun generateText(
         providerSetting: ProviderSetting.OpenAI,
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): MessageChunk = withContext(Dispatchers.IO) {
-        val requestBody =
-            buildChatCompletionRequest(
-                messages = messages,
-                params = params,
-                providerSetting = providerSetting
-            )
-
-        val requestBuilder = Request.Builder()
-            .url("${providerSetting.baseUrl}${providerSetting.chatCompletionsPath}")
-            .headers(params.customHeaders.toHeaders())
-            .suppressContentLogs(params.suppressContentLogs)
-            .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()).withoutAutomaticReplay())
-            .configureReferHeaders(providerSetting.baseUrl)
-        val request = authenticator.authenticate(requestBuilder, providerSetting).build()
+        val request = prepareRequest(providerSetting, messages, params, stream = false)
 
         client.newCall(request).await { response ->
             if (!response.isSuccessful) {
@@ -162,24 +170,7 @@ class ChatCompletionsAPI(
     ): Flow<MessageChunk> = callbackFlow {
         val timing = GenerationTimingTrace("chat_completions:${params.model.id}")
         var receivedCharacters = 0
-        val requestBody = buildChatCompletionRequest(
-            messages = messages,
-            params = params,
-            providerSetting = providerSetting,
-            stream = true,
-        )
-
-        val requestBuilder = Request.Builder()
-            .url("${providerSetting.baseUrl}${providerSetting.chatCompletionsPath}")
-            .headers(params.customHeaders.toHeaders())
-            .suppressContentLogs(params.suppressContentLogs)
-            .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()).withoutAutomaticReplay())
-            .addHeader("Content-Type", "application/json")
-            .configureReferHeaders(providerSetting.baseUrl)
-        val request = authenticator.authenticate(requestBuilder, providerSetting).build()
-
-        // just for debugging response body
-        // println(client.newCall(request).await().body?.string())
+        val request = prepareRequest(providerSetting, messages, params, stream = true)
 
         val completedNormally = AtomicBoolean(false)
         val toolCalls = ChatCompletionToolCalls()
@@ -351,9 +342,10 @@ class ChatCompletionsAPI(
     ): JsonObject {
         val host = providerSetting.baseUrl.toHttpUrl().host
         val isGeminiEndpoint = isGeminiOpenAiEndpoint(providerSetting.baseUrl)
+        val chatMessages = if (params.useGptChatPrefix) messages.splitGptChatPrompt().chatMessages() else messages
         return buildJsonObject {
             put("model", params.model.modelId)
-            if (!params.moveMessagesAfterTools) put("messages", buildMessages(messages))
+            if (!params.moveMessagesAfterTools) put("messages", buildMessages(chatMessages))
 
             if (isModelAllowTemperature(params.model)) {
                 if (params.temperature != null) put("temperature", params.temperature)
@@ -520,7 +512,7 @@ class ChatCompletionsAPI(
                     }
                 }
             }
-            if (params.moveMessagesAfterTools) put("messages", buildMessages(messages))
+            if (params.moveMessagesAfterTools) put("messages", buildMessages(chatMessages))
         }.mergeCustomBody(params.customBody).let(AssistantTurnProtocol.CHAT_COMPLETIONS::separate).also { body ->
             runCatching { params.onRequestPrepared?.invoke(body) }
         }
@@ -586,6 +578,24 @@ class ChatCompletionsAPI(
                                 "content",
                                 tool.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text })
                         })
+                    }
+                    // Preserve the adjacency of all parallel tool responses before attaching their images.
+                    val images = group.tools.flatMap { tool ->
+                        tool.output.filterIsInstance<UIMessagePart.Image>().mapNotNull { image ->
+                            image.encodeBase64().getOrNull()?.let { encoded ->
+                                buildJsonObject {
+                                    put("type", "image_url")
+                                    put("image_url", buildJsonObject { put("url", encoded.base64) })
+                                }
+                            }
+                        }
+                    }
+                    if (images.isNotEmpty()) {
+                        add(buildJsonObject {
+                            put("role", "user")
+                            put("content", JsonArray(images))
+                        })
+                        recordToolImages("openai_chat", images.size)
                     }
                 }
             }
@@ -665,6 +675,18 @@ class ChatCompletionsAPI(
                                 add(part.toOpenAiInputAudioJson())
                             }
 
+                            is UIMessagePart.Video -> {
+                                val encodedVideo = part.encodeMedia(withPrefix = true).getOrElse {
+                                    throw IllegalStateException("Failed to encode video: ${it.message}", it)
+                                }
+                                add(buildJsonObject {
+                                    put("type", "video_url")
+                                    put("video_url", buildJsonObject {
+                                        put("url", encodedVideo.base64)
+                                    })
+                                })
+                            }
+
                             else -> {}
                         }
                     }
@@ -717,6 +739,18 @@ class ChatCompletionsAPI(
 
                             is UIMessagePart.Audio -> {
                                 add(part.toOpenAiInputAudioJson())
+                            }
+
+                            is UIMessagePart.Video -> {
+                                val encodedVideo = part.encodeMedia(withPrefix = true).getOrElse {
+                                    throw IllegalStateException("Failed to encode video: ${it.message}", it)
+                                }
+                                add(buildJsonObject {
+                                    put("type", "video_url")
+                                    put("video_url", buildJsonObject {
+                                        put("url", encodedVideo.base64)
+                                    })
+                                })
                             }
 
                             else -> {}
@@ -857,7 +891,9 @@ class ChatCompletionsAPI(
     }
 
     private fun List<UIMessagePart>.isOnlyTextPart(): Boolean {
-        val gonnaSend = filter { it is UIMessagePart.Text || it is UIMessagePart.Image || it is UIMessagePart.Audio }.size
+        val gonnaSend = filter {
+            it is UIMessagePart.Text || it is UIMessagePart.Image || it is UIMessagePart.Audio || it is UIMessagePart.Video
+        }.size
         val texts = filter { it is UIMessagePart.Text }.size
         return gonnaSend == texts && texts == 1
     }

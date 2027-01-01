@@ -72,11 +72,18 @@ import me.rerere.rikkahub.RouteActivity
 import me.rerere.rikkahub.data.ai.GenerationChunk
 import me.rerere.rikkahub.data.ai.compressionUsageContextVersion
 import me.rerere.rikkahub.data.ai.GenerationHandler
+import me.rerere.rikkahub.data.ai.audioInputExplanation
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.tools.LocalToolOption
 import me.rerere.rikkahub.data.ai.tools.chatImageReferenceMessages
+import me.rerere.rikkahub.data.ai.tools.ChatImageRecall
+import me.rerere.rikkahub.data.ai.tools.bindImageQuote
+import me.rerere.rikkahub.data.ai.gemini.HistoricalImageOcr
+import me.rerere.rikkahub.data.voice.supportsImageInput
 import me.rerere.rikkahub.data.ai.tools.REQUEST_VOICE_CALL_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.ChatToolFactory
+import me.rerere.rikkahub.data.ai.tools.runtime.ExecutionScope
+import me.rerere.rikkahub.data.ai.tools.runtime.ToolRuntimeOptions
 import me.rerere.rikkahub.data.ai.transformers.Base64ImageToLocalFileTransformer
 import me.rerere.rikkahub.data.ai.transformers.chatInputTransformers
 import me.rerere.rikkahub.data.ai.transformers.HeartbeatVoiceCallContextTransformer
@@ -106,38 +113,43 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.emergentMemoryTarget
 import me.rerere.rikkahub.data.voice.VOICE_CALL_UNAVAILABLE_MESSAGE
 import me.rerere.rikkahub.data.voice.ChatVoiceReplyMaterializer
-import me.rerere.rikkahub.data.voice.inspectChatVoiceReplyMaterialization
-import me.rerere.rikkahub.data.voice.toDiagnosticDetails
+
 import me.rerere.rikkahub.data.voice.chatVoiceReply
 import me.rerere.rikkahub.data.voice.withEditedChatVoiceReplyText
 import me.rerere.rikkahub.data.voice.updateChatVoiceReplySegment
-import me.rerere.rikkahub.data.voice.VoiceCallCompletion
-import me.rerere.ai.provider.supportsAudioInput
+import me.rerere.common.android.DiagnosticField
 import me.rerere.rikkahub.data.voice.AudioTranscriptCache
+import me.rerere.rikkahub.data.ai.usesInlineTranscript
 import me.rerere.rikkahub.data.voice.VoiceCallVisualSendStatus
 import me.rerere.rikkahub.data.voice.voiceCallRecord
 import me.rerere.rikkahub.data.voice.standaloneVoiceCallRecord
 import me.rerere.rikkahub.data.voice.withStandaloneVoiceCallSummary
+import me.rerere.ai.ui.UIMessageAnnotation.McpTaskRecord
+import me.rerere.rikkahub.data.mcp.mcpTaskRecord
+import me.rerere.rikkahub.data.mcp.mcpTaskReplySource
+import me.rerere.rikkahub.data.mcp.snapshotMcpTaskForFork
+import me.rerere.rikkahub.data.mcp.standaloneMcpTaskRecord
+import me.rerere.rikkahub.data.mcp.withMcpTaskRecord
+import me.rerere.rikkahub.data.mcp.mcpTaskSummaryPrompt
 import me.rerere.rikkahub.data.voice.voiceCallSummaryPrompt
 import me.rerere.rikkahub.data.ai.prompts.buildVoiceCallAudioTagPrompt
 import me.rerere.rikkahub.data.voice.consumePendingVoiceCallEndedEvent
 import me.rerere.rikkahub.data.voice.effectiveVoiceWorldbook
-import me.rerere.rikkahub.data.voice.VoiceCallSpeechInput
 import me.rerere.rikkahub.data.voice.VoiceCallSpeechSource
 import me.rerere.rikkahub.data.voice.VoiceCallAudioTagMode
 import me.rerere.rikkahub.data.voice.forVoiceCallProvider
 import me.rerere.rikkahub.data.voice.withoutVoiceCallAudioTagsForNormalContext
 import me.rerere.rikkahub.data.voice.sanitizeVoiceCallTextForTranslation
 import me.rerere.rikkahub.data.model.AssistantAffectScope
-import me.rerere.rikkahub.data.model.AutoCompressConfig
 import me.rerere.rikkahub.data.model.MessageNode
+import me.rerere.rikkahub.data.model.scopeArchivedQuotes
 import me.rerere.rikkahub.data.model.momentPersonaName
 import me.rerere.rikkahub.data.model.momentScopeId
 import me.rerere.rikkahub.data.model.messagesForGeneration
+import me.rerere.rikkahub.data.model.regenerationFollowsPollingReply
 import me.rerere.rikkahub.data.model.personaScopeId
 import me.rerere.rikkahub.data.model.MemoryScope
 import me.rerere.rikkahub.data.model.replaceRegexes
-import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.data.model.toInitialMessageNodes
 import me.rerere.rikkahub.data.repository.AssistantAlbumImage
 import me.rerere.rikkahub.data.repository.ConversationRepository
@@ -148,6 +160,7 @@ import me.rerere.rikkahub.data.repository.MomentRepository
 import me.rerere.rikkahub.data.repository.AnonymousQuestionRepository
 import me.rerere.rikkahub.data.repository.AnonymousQuestionEntry
 import me.rerere.rikkahub.utils.applyPlaceholders
+import me.rerere.rikkahub.utils.NotificationUtil
 import me.rerere.rikkahub.utils.sendNotification
 import me.rerere.rikkahub.utils.cancelNotification
 import java.time.Instant
@@ -180,11 +193,6 @@ private val VOICE_CALL_ACTIVE_TOOL_STATUS = """
     Voice-call state: ACTIVE. The call is connected.
     Follow the current voice-call system instructions for audio-tag output. Do not invent a second
     tag policy in this tool result.
-""".trimIndent()
-
-private val VOICE_CALL_ENDED_TOOL_STATUS = """
-    Voice-call state: ENDED. The call has been disconnected.
-    The call-specific audio-tag policy no longer applies after hangup.
 """.trimIndent()
 
 private const val PROACTIVE_VOICE_CALL_SYSTEM_PROMPT = """
@@ -243,7 +251,13 @@ data class CompressionMemoryNotice(
         get() = longAdded + longUpdated + emergentAdded + emergentUpdated > 0
 }
 
+internal fun conversationToolPrompt(assistant: Assistant): String? = listOfNotNull(
+    PROACTIVE_VOICE_CALL_SYSTEM_PROMPT.trimIndent().takeIf { LocalToolOption.VoiceCall in assistant.localTools },
+    ANONYMOUS_QUESTION_SYSTEM_PROMPT.takeIf { assistant.anonymousQuestionBoxEnabled },
+).joinToString("\n\n").takeIf { it.isNotBlank() }
+
 class ChatService(
+    private val unreadTracker: UnreadConversationTracker,
     private val context: Application,
     private val appScope: AppScope,
     private val settingsStore: SettingsStore,
@@ -262,15 +276,18 @@ class ChatService(
 ) {
     // 统一会话管理
     private val sessions = ConcurrentHashMap<Uuid, ConversationSession>()
+    private val callFinalizations = VoiceCallFinalizations(appScope)
+    private val taskSummaryJobs = McpTaskSummaryJobs()
+    val compressingMcpTaskIds: StateFlow<Set<String>> = taskSummaryJobs.taskIds
     private val _sessionsVersion = MutableStateFlow(0L)
-    private val conversationPersistence = ConversationPersistence(conversationRepo, filesManager, ::getOrCreateSession)
+    private val conversationPersistence = ConversationPersistence(conversationRepo, filesManager, ::getOrCreateSession, unreadTracker)
     private val compressionDiagnostics = ConversationCompressionDiagnosticsRecorder()
     private val compressionMemoryWriter by lazy {
         CompressionMemoryWriter(
             settingsStore, conversationRepo, memoryRepository, providerManager, appScope,
             ::bindEmergentMemoryLorebook,
         ) { conversationId, bookId ->
-            updateStoredConversation(conversationId) { latest -> latest.copy(lorebookIds = latest.lorebookIds - bookId) }
+            conversationPersistence.updateStoredConversation(conversationId, metadataOnly = true) { latest -> latest.copy(lorebookIds = latest.lorebookIds - bookId) }
         }
     }
 
@@ -388,7 +405,7 @@ class ChatService(
         session.withRefSuspend {
             try {
                 session.initializeState {
-                    conversationRepo.getConversationById(conversationId) ?: session.state.value
+                    conversationPersistence.loadPersistedConversation(session, allowPartial = true) ?: session.state.value
                 }
                 if (!session.deleted) block()
             } catch (error: CancellationException) {
@@ -405,8 +422,6 @@ class ChatService(
         return getOrCreateSession(conversationId).state
     }
 
-    internal fun getVoiceCallSpeechFlow(conversationId: Uuid): StateFlow<VoiceCallSpeechInput> =
-        getOrCreateSession(conversationId).voiceCallSpeech.state
 
     fun getGenerationJobStateFlow(conversationId: Uuid): Flow<Job?> {
         val session = sessions[conversationId] ?: return flowOf(null)
@@ -418,25 +433,11 @@ class ChatService(
         return session.processingStatus
     }
 
-    fun getCompressionDiagnosticsFlow(conversationId: Uuid): StateFlow<List<String>> =
-        compressionDiagnostics.observe(conversationId)
+    internal fun conversationForDiagnostics(conversationId: Uuid): Conversation? =
+        sessions[conversationId]?.initializedConversation()
 
-    fun clearCompressionDiagnostics(conversationId: Uuid) {
-        compressionDiagnostics.clear(conversationId)
-    }
-
-    fun recordCompressionDiagnosticSnapshot(
-        conversationId: Uuid,
-        stage: String,
-        details: String? = null,
-    ) {
-        compressionDiagnostics.record(
-            conversationId = conversationId,
-            stage = stage,
-            conversation = getConversationFlow(conversationId).value,
-            details = details,
-        )
-    }
+    internal fun pendingUserNode(conversationId: Uuid): StateFlow<MessageNode?> =
+        getOrCreateSession(conversationId).pendingUserNode
 
     private val storageMaintenance = Mutex()
 
@@ -466,7 +467,7 @@ class ChatService(
 
     suspend fun initializeConversation(conversationId: Uuid, initialAssistantId: Uuid? = null) {
         val session = getOrCreateSession(conversationId)
-        val initializedConversation = session.initializeState {
+        session.initializeState {
             val conversation = conversationPersistence.loadPersistedConversation(session, allowPartial = true)
             if (conversation != null) {
                 settingsStore.updateAssistant(conversation.assistantId)
@@ -483,15 +484,11 @@ class ChatService(
                 ).copy(messageNodes = assistant.toInitialMessageNodes()).withInitialCompressionTimeMode(assistant)
             }
         }
-        compressionDiagnostics.record(
-            conversationId = conversationId,
-            stage = "initialize.ready",
-            conversation = initializedConversation,
-        )
     }
+
     // ---- 发送消息 ----
 
-    fun sendMessage(
+    internal fun sendMessage(
         conversationId: Uuid,
         content: List<UIMessagePart>,
         answer: Boolean = true,
@@ -504,14 +501,25 @@ class ChatService(
         voiceCallInputTiming: GenerationTimingTrace? = null,
         quote: MessageQuote? = null,
         stickers: List<Sticker> = emptyList(),
+        call: VoiceCallSpeechSource? = null,
+        onInputRejected: (() -> Unit)? = null,
     ) {
-        if (stickers.isEmpty() && content.isEmptyInputMessage()) return
+        if (stickers.isEmpty() && content.isEmptyInputMessage() && quote?.image == null) return
 
         val timing = if (requestMode == ChatRequestMode.VoiceCall && answer) {
             voiceCallInputTiming ?: GenerationTimingTrace("voice_call:$conversationId")
         } else null
         timing?.mark("send_requested")
         val session = getOrCreateSession(conversationId)
+        val inputParts = if (quote?.image != null && content.isEmptyInputMessage()) {
+            listOf(UIMessagePart.Text("看看这张图片。"))
+        } else content
+        val outgoing = UIMessage(role = MessageRole.USER, parts = inputParts, quote = quote)
+        val nodeId = Uuid.random()
+        val pending = if (requestMode == ChatRequestMode.Normal) {
+            MessageNode(id = nodeId, messages = listOf(outgoing.withUserStickers(stickers)))
+        } else null
+        val closingRecord = callFinalizations.pendingRecord(conversationId)
         val previousJob = session.getJob()
         previousJob?.cancel()
 
@@ -519,21 +527,20 @@ class ChatService(
             timing?.mark("send_worker_started")
             try {
                 previousJob?.join()
+                closingRecord?.join()
                 // The job is registered before start. New work waits for any ongoing cleanup.
                 storageMaintenance.withLock { }
                 timing?.mark("conversation_initialize_started")
                 initializeConversation(conversationId)
                 timing?.mark("conversation_initialize_finished")
                 timing?.mark("send_state_started")
-                val currentConversation = session.state.value
                 var notifyEndedEvent = false
-                val conversationBeforeSend = currentConversation
-                compressionDiagnostics.record(
-                    conversationId = conversationId,
-                    stage = "send.before",
-                    conversation = conversationBeforeSend,
-                    details = "answer=$answer requestMode=$requestMode",
-                )
+                val conversationBeforeSend = session.state.value
+                val boundQuote = if (quote?.image != null) {
+                    require(requestMode == ChatRequestMode.Normal)
+                    conversationBeforeSend.withSelectedImage(quote).bindImageQuote(quote, filesManager.appFilesDir)
+                } else quote
+
                 timing?.mark("send_state_finished")
                 timing?.mark("send_settings_started")
                 val settings = settingsStore.settingsFlow.first()
@@ -541,7 +548,7 @@ class ChatService(
                     ?: settings.getCurrentAssistant()
                 timing?.mark("send_settings_finished")
                 timing?.mark("user_input_preprocess_started")
-                val processedContent = preprocessUserInputParts(content, assistant)
+                val processedContent = preprocessUserInputParts(inputParts, assistant)
                 timing?.mark("user_input_preprocess_finished")
 
                 val voiceCallImageAnnotations = if (requestMode == ChatRequestMode.VoiceCall) {
@@ -560,15 +567,16 @@ class ChatService(
                 } else emptyList()
 
                 // 添加消息到列表
-                val userMessage = UIMessage(
-                    role = MessageRole.USER,
-                    parts = processedContent,
-                    quote = quote,
-                    annotations = voiceCallImageAnnotations,
-                ).withUserStickers(stickers)
+                val userMessage = if (pending != null && processedContent == inputParts && boundQuote === quote) {
+                    pending.currentMessage
+                } else {
+                    outgoing.copy(parts = processedContent, quote = boundQuote, annotations = voiceCallImageAnnotations).withUserStickers(stickers)
+                }
                 timing?.mark("user_message_save_started", userMessage.id.toString())
                 try {
-                    conversationPersistence.appendUserMessage(conversationId, userMessage) { latest ->
+                    val node = MessageNode(id = nodeId, messages = listOf(userMessage))
+                    if (requestMode == ChatRequestMode.VoiceCall) call?.includeUser(userMessage.id)
+                    conversationPersistence.appendUserMessage(conversationId, node) { latest ->
                         val consumption = if (answer && requestMode == ChatRequestMode.Normal) latest.consumePendingVoiceCallEndedEvent() else null
                         notifyEndedEvent = consumption?.shouldNotifyModel == true
                         consumption?.conversation ?: latest
@@ -577,6 +585,7 @@ class ChatService(
                     filesManager.deleteChatFiles(voiceCallImageAnnotations.map { it.uri.toUri() })
                     throw error
                 }
+                if (pending != null) session.pendingUserNode.compareAndSet(pending, null)
                 onVoiceCallArchiveImagesSaved?.invoke()
                 timing?.mark("user_message_save_finished", userMessage.id.toString())
                 timing?.mark("user_message_hook_started")
@@ -587,9 +596,8 @@ class ChatService(
                 )
                 timing?.mark("user_message_hook_finished")
                 val audioUrls = userMessage.parts.filterIsInstance<UIMessagePart.Audio>().map { it.url }.distinct()
-                val activeModel = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
-                val deferTranscriptForInlineTag = requestMode == ChatRequestMode.Normal && answer &&
-                    activeModel?.supportsAudioInput() == true
+                // Generation owns the transcript until it finishes. Starting ASR here races the direct request.
+                val deferTranscriptForInlineTag = answer && usesInlineTranscript(requestMode.name)
                 if (deferTranscriptForInlineTag && audioUrls.isNotEmpty()) {
                     audioUrls.forEach(AudioTranscriptCache::markWaitingForAi)
                 } else if (audioUrls.isNotEmpty() && !deferTranscriptForInlineTag) {
@@ -607,11 +615,7 @@ class ChatService(
                         }
                     }
                 }
-                compressionDiagnostics.record(
-                    conversationId = conversationId,
-                    stage = "send.saved",
-                    conversation = getConversationFlow(conversationId).value,
-                )
+
 
                 // 开始补全
                 if (answer) {
@@ -643,30 +647,13 @@ class ChatService(
                             voiceCallRuntimeState = voiceCallRuntimeState,
                             voiceCallUserEventState = voiceCallUserEventState,
                             requestTiming = timing,
+                            call = call,
                             requestMessageParts = requestParts,
                             onVoiceCallVisualSendStatus = onVoiceCallVisualSendStatus,
                         )
                     } finally {
                         if (deferTranscriptForInlineTag && audioUrls.isNotEmpty()) {
                             audioUrls.forEach(AudioTranscriptCache::clearWaitingForAi)
-                        }
-                    }
-                    if (deferTranscriptForInlineTag && audioUrls.isNotEmpty()) {
-                        val missingAudioUrls = audioUrls.filter { AudioTranscriptCache.getTranscriptSync(context, it) == null }
-                        if (missingAudioUrls.isNotEmpty()) {
-                            runCatching { org.koin.core.context.GlobalContext.get().get<okhttp3.OkHttpClient>() }.getOrNull()?.let { httpClient ->
-                                missingAudioUrls.forEach { audioUrl ->
-                                    AudioTranscriptCache.enqueue(
-                                        context = context,
-                                        uriString = audioUrl,
-                                        settings = settings,
-                                        assistant = assistant,
-                                        providers = providerManager,
-                                        httpClient = httpClient,
-                                        appScope = appScope,
-                                    )
-                                }
-                            }
                         }
                     }
                 }
@@ -685,9 +672,20 @@ class ChatService(
                     )
                 }
                 if (e is CancellationException) throw e
-                timing?.mark(if (e is CancellationException) "send_cancelled" else "send_failed")
+                timing?.mark("send_failed")
+                if (pending != null && session.pendingUserNode.value === pending) {
+                    compressionDiagnostics.recordFailure("persistence", e)
+                }
                 Logging.log(TAG, "sendMessage failed: ${e.safeFailureDiagnostic()}")
                 addError(e, conversationId, title = context.getString(R.string.error_title_send_message))
+            }
+        }
+        if (pending != null) {
+            session.pendingUserNode.value = pending
+            job.invokeOnCompletion {
+                if (session.pendingUserNode.compareAndSet(pending, null) && !session.deleted) {
+                    onInputRejected?.invoke()
+                }
             }
         }
         session.setJob(job)
@@ -719,13 +717,19 @@ class ChatService(
         message: UIMessage,
         regenerateAssistantMsg: Boolean = true
     ) {
+        // Ordinary regeneration cannot recreate the transient observations of a polling round.
+        if (regenerateAssistantMsg && message.mcpTaskReplySource() != null) return
         val session = getOrCreateSession(conversationId)
+        val snapshot = session.state.value
+        if (snapshot.messageNodes.none { it.id !in snapshot.compressedMessageNodeIds && it.currentMessage.id == message.id }) return
+        val closingRecord = callFinalizations.pendingRecord(conversationId)
         val previousJob = session.getJob()
         previousJob?.cancel()
 
         val job = appScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             try {
                 previousJob?.join()
+                closingRecord?.join()
                 // The job is registered before start. New work waits for any ongoing cleanup.
                 storageMaintenance.withLock { }
                 val conversation = session.state.value
@@ -733,24 +737,23 @@ class ChatService(
                 if (message.role == MessageRole.USER) {
                     // 如果是用户消息，则截止到当前消息
                     mutateConversation(conversationId) { latest ->
-                        val index = latest.messageNodes.indexOfFirst { it.messages.any { it.id == message.id } }
-                        require(index >= 0) { "Message not found" }
-                        latest.copy(messageNodes = latest.messageNodes.take(index + 1))
+                        latest.truncateAtUser(message.id)
                     }
-                    autoCompressConversationIfNeeded(conversationId, getConversationFlow(conversationId).value)
-                    handleMessageComplete(conversationId)
+                    autoCompressConversationIfNeeded(conversationId, getConversationFlow(conversationId).value, message)
+                    handleMessageComplete(conversationId, taskCutoff = message)
                 } else {
                     if (regenerateAssistantMsg) {
                         val node = conversation.getMessageNodeByMessage(message)
                         val nodeIndex = conversation.messageNodes.indexOf(node)
-                        require(nodeIndex >= 0) { "Message not found" }
+                        require(nodeIndex >= 0 && conversation.messageNodes[nodeIndex].id !in conversation.compressedMessageNodeIds) { "Message not found" }
                         val isTailRegenerate = shouldAutoCompressBeforeRegeneration(conversation, message)
-                        if (isTailRegenerate) autoCompressConversationIfNeeded(conversationId, conversation)
+                        if (isTailRegenerate) autoCompressConversationIfNeeded(conversationId, conversation, message)
                         val latestNodeIndex = getConversationFlow(conversationId).value.messageNodes.indexOfFirst { it.id == node?.id }
                         require(latestNodeIndex >= 0) { "Message not found after compression" }
                         handleMessageComplete(
                             conversationId, messageRange = 0..<latestNodeIndex,
                             allowMidTurnAutoCompression = isTailRegenerate,
+                            taskCutoff = message,
                         )
                     } else {
                         persistConversation(conversationId)
@@ -790,7 +793,7 @@ class ChatService(
         resumeToolApproval(conversationId, toolCallId, approved, reason, answer)
     }
 
-    internal fun acceptForegroundChatVoiceCall(conversationId: Uuid, toolCallId: String): Boolean {
+    internal fun acceptForegroundChatVoiceCall(conversationId: Uuid, toolCallId: String, call: VoiceCallSpeechSource): Boolean {
         if (VoiceCallSessionRegistry.isActive()) return false
         val tool = getOrCreateSession(conversationId).state.value.currentMessages
             .lastOrNull()?.getTools()?.firstOrNull {
@@ -798,11 +801,11 @@ class ChatService(
                     it.isPending && !it.isHeartbeatVoiceCall()
             } ?: return false
         if (!VoiceCallInviteDeadlines.recordForegroundChatAnswer(context, tool.toolCallId)) return false
-        resumeToolApproval(conversationId, tool.toolCallId, approved = true, acceptedInvitation = true)
+        resumeToolApproval(conversationId, tool.toolCallId, approved = true, acceptedInvitation = true, call = call)
         return true
     }
 
-    internal fun acceptHeartbeatVoiceCall(conversationId: Uuid, invitationId: String): Boolean {
+    internal fun acceptHeartbeatVoiceCall(conversationId: Uuid, invitationId: String, call: VoiceCallSpeechSource): Boolean {
         if (!VoiceCallInviteDeadlines.ownsHeartbeatAnswer(invitationId)) return false
         val invite = VoiceCallInviteDeadlines.forTool(context, invitationId) ?: return false
         val session = getOrCreateSession(conversationId)
@@ -816,7 +819,7 @@ class ChatService(
             invite.caller?.assistantId != conversation.assistantId.toString()
         ) return false
         VoiceCallInviteDeadlines.finishHeartbeatAnswer(context, invitationId, accepted = true) ?: return false
-        resumeToolApproval(conversationId, tool.toolCallId, approved = true, acceptedInvitation = true)
+        resumeToolApproval(conversationId, tool.toolCallId, approved = true, acceptedInvitation = true, call = call)
         return true
     }
 
@@ -910,6 +913,7 @@ class ChatService(
         reason: String = "",
         answer: String? = null,
         acceptedInvitation: Boolean = false,
+        call: VoiceCallSpeechSource? = null,
     ): Job {
         val session = getOrCreateSession(conversationId)
         val invite = VoiceCallInviteDeadlines.forTool(context, toolCallId)
@@ -919,12 +923,14 @@ class ChatService(
             if (inviteStatus == "missed") VOICE_CALL_TIMEOUT_REASON else "The voice call invitation is no longer active."
         } else reason
         VoiceCallInviteDeadlines.complete(context, toolCallId, effectiveApproved, effectiveReason)
+        val closingRecord = callFinalizations.pendingRecord(conversationId)
         val previousJob = session.getJob()
         previousJob?.cancel()
 
         val job = appScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             try {
                 previousJob?.join()
+                closingRecord?.join()
                 // The job is registered before start. New work waits for any ongoing cleanup.
                 storageMaintenance.withLock { }
                 val conversation = session.state.value
@@ -1003,6 +1009,7 @@ class ChatService(
                     handleMessageComplete(
                         conversationId = conversationId,
                         requestMode = resumeRequestMode,
+                        call = call,
                     )
                 }
 
@@ -1023,123 +1030,39 @@ class ChatService(
         return job
     }
 
-    fun reportVoiceCallClosed(
-        conversationId: Uuid,
-        toolCallId: String? = null,
-        failureMessage: String? = null,
-        voiceCallCompletion: VoiceCallCompletion? = null,
-    ): Job {
+    internal fun reportVoiceCallClosed(conversationId: Uuid, close: VoiceCallFinalization) {
         val session = getOrCreateSession(conversationId)
-        val previousJob = session.getJob()
-        previousJob?.cancel()
-
-        val job = appScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
-            try {
-                previousJob?.join()
-                // The job is registered before start. New work waits for any ongoing cleanup.
-                storageMaintenance.withLock { }
-
-                // Audio tags are call-only speech metadata. Preserve the primary text while
-                // removing the selected branch's tags before it returns to normal chat.
-                mutateConversation(conversationId) { latest ->
-                    var conversation = latest.let { current ->
-                        current.updateCurrentMessages(
-                            current.currentMessages.map(UIMessage::withoutVoiceCallAudioTagsForNormalContext)
-                        )
+        val generation = session.getJob()
+        val started = System.nanoTime()
+        callFinalizations.start(conversationId, generation) { recordSaved ->
+            session.withRefSuspend {
+                try {
+                    storageMaintenance.withLock { }
+                    if (session.deleted) return@withRefSuspend
+                    val initialAudio = withContext(Dispatchers.Main) { close.audioSnapshot() }
+                    val saved = mutateConversation(conversationId) { latest ->
+                        latest.finishVoiceCall(close, initialAudio, ::cancelToolByUser)
                     }
-                    val completedCallMessages = voiceCallCompletion?.let { completion ->
-                        conversation.currentMessages.filter { message ->
-                            message.id.toString() in completion.messageIds &&
-                                (message.role == MessageRole.USER || message.role == MessageRole.ASSISTANT)
-                        }
-                    }.orEmpty()
-                    val hasVoiceCallConversation = completedCallMessages.any { it.toText().isNotBlank() }
-                    voiceCallCompletion?.let { completion ->
-                        val hasAiContent = completedCallMessages.any { message ->
-                            message.role == MessageRole.ASSISTANT && message.toText().isNotBlank()
-                        }
-                        val hasArchivedImages = completedCallMessages.any { message ->
-                            message.annotations.any { it is UIMessageAnnotation.VoiceCallImageAttachment }
-                        }
-                        if (hasVoiceCallConversation) {
-                            val recordNode = UIMessage(
-                                role = MessageRole.ASSISTANT,
-                                parts = emptyList(),
-                                annotations = listOf(
-                                    UIMessageAnnotation.VoiceCallRecord(
-                                        callId = completion.callId,
-                                        durationSeconds = completion.durationSeconds,
-                                        cardAnchor = hasAiContent || hasArchivedImages,
-                                        standalone = true,
-                                        messageIds = completion.messageIds,
-                                        audioSegmentsByMessageId = completion.audioSegmentsByMessageId,
-                                        pendingEndedEvent = true,
-                                    )
-                                ),
-                            ).toMessageNode()
-                            conversation = conversation.copy(
-                                messageNodes = conversation.messageNodes + recordNode
-                            )
+                    recordSaved()
+                    val record = saved.standaloneVoiceCallRecord(close.call.callId) ?: return@withRefSuspend
+                    val audio = withContext(Dispatchers.Main) {
+                        close.awaitAudioSaves()
+                        close.audioSnapshot().filterKeys { it in record.messageIds }
+                    }
+                    if (audio != record.audioSegmentsByMessageId && !session.deleted) {
+                        conversationPersistence.updateStoredConversation(conversationId) { latest ->
+                            latest.withFinalVoiceCallAudio(record.callId, audio)
                         }
                     }
-                    if (toolCallId != null) {
-                        val target = conversation.messageNodes.mapIndexedNotNull { nodeIndex, node ->
-                            node.messages.mapIndexedNotNull { messageIndex, message ->
-                                messageIndex.takeIf {
-                                    message.parts.any { part ->
-                                        part is UIMessagePart.Tool &&
-                                            part.toolCallId == toolCallId &&
-                                            part.toolName == REQUEST_VOICE_CALL_TOOL_NAME
-                                    }
-                                }?.let { messageIndex -> nodeIndex to messageIndex }
-                            }.firstOrNull()
-                        }.firstOrNull()
-
-                        if (target != null) {
-                            val (targetNodeIndex, targetMessageIndex) = target
-                            val result = buildJsonObject {
-                                put("success", failureMessage == null)
-                                put("status", if (failureMessage == null) "ended" else "failed")
-                                put("message", VOICE_CALL_ENDED_TOOL_STATUS)
-                                if (failureMessage != null) {
-                                    put("error", failureMessage)
-                                }
-                            }.toString()
-                            val updatedNodes = conversation.messageNodes.mapIndexed { nodeIndex, node ->
-                                if (nodeIndex != targetNodeIndex) {
-                                    node
-                                } else {
-                                    node.copy(
-                                        messages = node.messages.mapIndexed { messageIndex, message ->
-                                            if (messageIndex != targetMessageIndex) {
-                                                message
-                                            } else {
-                                                message.copy(
-                                                    parts = message.parts.map { part ->
-                                                        if (part is UIMessagePart.Tool && part.toolCallId == toolCallId) {
-                                                            part.copy(output = listOf(UIMessagePart.Text(result)))
-                                                        } else {
-                                                            part
-                                                        }
-                                                    }
-                                                )
-                                            }
-                                        },
-                                        selectIndex = targetMessageIndex,
-                                    )
-                                }
-                            }
-                            conversation = conversation.copy(messageNodes = updatedNodes)
-                        }
-                    }
-                    conversation
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    addError(e, conversationId, title = context.getString(R.string.error_title_voice_call))
+                } finally {
+                    recordHangupDuration(DiagnosticField.HANGUP_BACKGROUND_PERSIST_MS, started)
                 }
-            } catch (e: Exception) {
-                addError(e, conversationId, title = context.getString(R.string.error_title_voice_call))
             }
         }
-        session.setJob(job)
-        return job
     }
 
     // ---- 处理消息补全 ----
@@ -1155,6 +1078,8 @@ class ChatService(
         requestTiming: GenerationTimingTrace? = null,
         requestMessageParts: List<UIMessagePart> = emptyList(),
         onVoiceCallVisualSendStatus: ((VoiceCallVisualSendStatus) -> Unit)? = null,
+        call: VoiceCallSpeechSource? = null,
+        taskCutoff: UIMessage? = null,
         allowMidTurnAutoCompression: Boolean = requestMode == ChatRequestMode.Normal && messageRange == null,
     ) {
         val timing = requestTiming ?: if (requestMode == ChatRequestMode.VoiceCall) {
@@ -1164,8 +1089,11 @@ class ChatService(
         timing?.mark("completion_handler_started")
         val settings = settingsStore.settingsFlow.first()
         val initialConversation = getConversationFlow(conversationId).value
-        val assistant = (settings.getAssistantById(initialConversation.assistantId)
-            ?: settings.getCurrentAssistant()).withConversationTimeMode(initialConversation.compressionTimeMode)
+        val configuredAssistant = settings.getAssistantById(initialConversation.assistantId)
+            ?: settings.getCurrentAssistant()
+        val assistant = configuredAssistant.withConversationTimeMode(
+            initialConversation.withEffectiveTime(configuredAssistant).compressionTimeMode,
+        )
         val model = settings.findModelById(assistant.chatModelId ?: settings.chatModelId) ?: run {
             onVoiceCallVisualSendStatus?.invoke(VoiceCallVisualSendStatus.FAILED)
             return
@@ -1185,6 +1113,7 @@ class ChatService(
         var visualResponseReported = false
         var initialAssistantParts: List<UIMessagePart>? = null
         var initialAssistantId: Uuid? = null
+        var replyId: Uuid? = null
         runCatching {
             val requestContainsImages = requestMessageParts.any { it is UIMessagePart.Image }
             if (requestMessageParts.isNotEmpty()) {
@@ -1232,15 +1161,13 @@ class ChatService(
                 .takeWhile { it.id != selectedUserId }
                 .count { it.role == MessageRole.USER } + if (selectedUserId == null) 0 else 1
             if (requestMode == ChatRequestMode.VoiceCall) {
-                speechReply = session.voiceCallSpeech.begin(
+                speechReply = call?.begin(
                     generationJob = currentCoroutineContext().job,
                     historyMessageIds = generationBaseMessageIds,
                     tagMode = voiceCallAudioTagMode,
                     timing = turnTiming,
                 )
             }
-            val voiceCallToolEnabled = LocalToolOption.VoiceCall in assistant.localTools
-            val proactiveVoiceCallEnabled = voiceCallToolEnabled
             val momentScopeId = conversation.momentScopeId(assistant)
             val anonymousQuestionScopeId = conversation.personaScopeId(assistant)
             val anonymousQuestionContextPrompt = when {
@@ -1256,20 +1183,26 @@ class ChatService(
 
                 else -> null
             }
-            val runtimeUserContextPrompt = listOfNotNull(
+            val runtimeProtocolPrompt = listOfNotNull(
                 voiceCallRuntimePrompt,
-                if (requestMode == ChatRequestMode.VoiceCall) listOf(
+                if (requestMode == ChatRequestMode.VoiceCall) listOfNotNull(
                     VOICE_CALL_SYSTEM_PROMPT_COMMON.trimIndent(),
                     buildVoiceCallAudioTagPrompt(voiceCallProvider.effectiveVoiceWorldbook()),
+                    requestMode.voicePaceProtocol(voiceCallRuntimeState),
                 ).joinToString("\n\n") else null,
+                if (requestMode == ChatRequestMode.Normal &&
+                    LocalToolOption.InteractiveWidget in assistant.localTools
+                ) INTERACTIVE_WIDGET_PROTOCOL.trimIndent() else null,
+            ).joinToString("\n\n").takeIf { it.isNotBlank() }
+            val runtimeUserContextPrompt = listOfNotNull(
                 momentContextPrompt,
                 anonymousQuestionContextPrompt,
             ).joinToString("\n\n").takeIf { it.isNotBlank() }
             val callSummaryPrompt = conversation.voiceCallSummaryPrompt(messageRange)
+            val requestSummary = conversation.summaryForRequest(messageRange)
             var voiceCallFailureReported = false
             Log.i("PromptCacheContext", "conversation=$conversationId requestMode=$requestMode runtimeState=$voiceCallRuntimeState " +
-                "connectionEvent=${voiceCallUserEventState != null} historyProjection=spoken_text " +
-                "runtimePlacement=${if (runtimeUserContextPrompt != null) "last_user" else "none"}")
+                "connectionEvent=${voiceCallUserEventState != null} historyProjection=spoken_text")
             val streamProjection = ConversationStreamProjection()
             val midTurnCompression = if (allowMidTurnAutoCompression && requestMode == ChatRequestMode.Normal) {
                 MidTurnAutoCompression(
@@ -1292,21 +1225,45 @@ class ChatService(
                             compressConversation(
                                 conversationId, config?.additionalPrompt.orEmpty(), config?.targetTokens ?: 2000,
                                 keepRecentMessages = plan.keepRecentMessages,
-                                autoCompressConfig = if (assistant.allowConversationSystemPrompt) config else null,
                                 compressVisibleNodes = plan.compressVisibleNodes,
                                 protectedTrailingNodeCount = protectedCount,
+                                taskCutoff = taskCutoff,
                             )
                         } finally {
                             session.processingStatus.value = null
                         }
                     },
+                    taskCutoff = taskCutoff,
                     onFailure = { Logging.log(TAG, "midTurnCompression: ${it.safeFailureDiagnostic()}") },
                 )
             } else null
             var voiceDiagnostics: GenerationResponseDiagnostics? = null
+            var saveVoiceReplyTranscript: ((String) -> Unit)? = null
             var pendingQuoteMessages: List<UIMessage>? = null
             var imageReferenceStepMessages = emptyList<UIMessage>()
+            val imageRecall = generationMessages.lastOrNull { it.role == MessageRole.USER }
+                ?.takeIf { requestMode == ChatRequestMode.Normal }?.let { user ->
+                    ChatImageRecall(
+                        requestId = user.id,
+                        selected = user.quote?.takeIf { it.image != null },
+                        filesDir = filesManager.appFilesDir,
+                        vision = requestModel.supportsImageInput(),
+                        quoteEnabled = assistant.enableAiMessageQuote,
+                        readCurrent = {
+                            val live = session.state.value
+                            val selected = user.quote?.takeIf { it.image != null }
+                            val source = if (selected != null) live.withSelectedImage(selected) else live
+                            source.takeIf {
+                                !session.deleted && session.getJob() === generationJob && generationJob.isActive &&
+                                    it.id == conversationId && it.assistantId == conversation.assistantId &&
+                                    live.compressedMessageNodeIds == session.state.value.compressedMessageNodeIds
+                            }
+                        },
+                        cachedOcr = { HistoricalImageOcr.cachedTranscript(context, it.url) },
+                    )
+                }
             val generationFlow = generationHandler.generateText(
+                imageRecall = imageRecall,
                 quoteConversation = conversation.takeUnless { requestMode == ChatRequestMode.VoiceCall },
                 onPendingQuote = { pendingQuoteMessages = it },
                 onAfterToolsStep = midTurnCompression?.let { it::afterToolsStep },
@@ -1327,7 +1284,9 @@ class ChatService(
                 suppressContentLogs = requestMode == ChatRequestMode.VoiceCall || requestMessageParts.isNotEmpty(),
                 onInputWarning = { warning ->
                     val warningText = warning.message.orEmpty()
-                    val title = if (warning is me.rerere.rikkahub.data.ai.ChatInputWarningException &&
+                    val title = if (requestMode == ChatRequestMode.VoiceCall) {
+                        context.getString(R.string.error_title_voice_call)
+                    } else if (warning is me.rerere.rikkahub.data.ai.ChatInputWarningException &&
                         (warningText.contains("语音") || warningText.contains("音频"))
                     ) "语音输入" else "图片识别"
                     addError(warning, conversationId, title = title)
@@ -1336,7 +1295,8 @@ class ChatService(
                 model = requestModel,
                 processingStatus = session.processingStatus,
                 messages = generationMessages,
-                startNewAssistantMessage = requestMode == ChatRequestMode.VoiceCall,
+                startNewAssistantMessage = requestMode == ChatRequestMode.VoiceCall ||
+                    conversation.regenerationFollowsPollingReply(messageRange, generationMessages.lastOrNull()),
                 assistant = if (requestMode == ChatRequestMode.VoiceCall &&
                     ((settings.getSelectedTTSProvider() as? TTSProviderSetting.ElevenLabs)?.let {
                         it.fullDuplex && it.isElevenLabsV4Family()
@@ -1345,27 +1305,28 @@ class ChatService(
                 conversationId = conversation.id,
                 requestSource = requestMode.name,
                 diagnosticTurn = diagnosticTurn,
-                onVoiceToolStep = { voiceDiagnostics = it },
+                onVoiceToolStep = { diagnostics, saveTranscript ->
+                    voiceDiagnostics = diagnostics
+                    saveVoiceReplyTranscript = saveTranscript
+                },
                 voiceCallTiming = turnTiming,
                 conversationSystemPrompt = conversation.customSystemPrompt,
-                conversationContextSummary = conversation.compressedSummary,
+                conversationContextSummary = requestSummary,
                 conversationUsageContextVersion = compressionUsageContextVersion(
-                    conversation.compressedSummary, conversation.activeCompressedMessageNodeIds,
+                    requestSummary, conversation.compressionContextNodeIds,
                 ),
                 conversationModeInjectionIds = conversation.modeInjectionIds,
                 conversationLorebookIds = conversation.lorebookIds,
                 runtimeStateSystemPrompt = additionalSystemPrompt,
                 voiceCallSummaryPrompt = callSummaryPrompt,
+                mcpTaskSummaryPrompt = conversation.mcpTaskSummaryPrompt(messageRange, taskCutoff = taskCutoff),
+                runtimeProtocolPrompt = runtimeProtocolPrompt,
                 runtimeUserContextPrompt = runtimeUserContextPrompt,
-                disabledToolNames = if (voiceCallRuntimeState == VoiceCallRuntimeState.ENDED) {
-                    setOf(REQUEST_VOICE_CALL_TOOL_NAME)
-                } else emptySet(),
-                extraSystemPrompt = listOfNotNull(
-                    PROACTIVE_VOICE_CALL_SYSTEM_PROMPT.trimIndent().takeIf { proactiveVoiceCallEnabled },
-                    ANONYMOUS_QUESTION_SYSTEM_PROMPT.takeIf {
-                        assistant.anonymousQuestionBoxEnabled
-                    },
-                ).joinToString("\n\n").takeIf { it.isNotBlank() },
+                runtimeOptions = ToolRuntimeOptions(
+                    scope = if (requestMode == ChatRequestMode.VoiceCall) ExecutionScope.VOICE_CALL else ExecutionScope.NORMAL,
+                    voiceEnded = voiceCallRuntimeState == VoiceCallRuntimeState.ENDED,
+                ),
+                extraSystemPrompt = conversationToolPrompt(assistant),
                 memories = buildList {
                     // 本地记忆工具记录统一属于助手，所有会话都读取同一份记忆。
                     addAll(memoryRepository.getMemories(MemoryScope.assistant(assistant.id)))
@@ -1374,18 +1335,30 @@ class ChatService(
                     add(HeartbeatVoiceCallContextTransformer)
                     addAll(chatInputTransformers)
                     add(templateTransformer)
-                    add(MessageQuoteInputTransformer(requestMode != ChatRequestMode.VoiceCall))
+                    add(MessageQuoteInputTransformer(requestMode != ChatRequestMode.VoiceCall) { outgoing ->
+                        val latest = session.state.value
+                        val requestId = generationMessages.lastOrNull { it.role == MessageRole.USER }?.id
+                        latest.scopeArchivedQuotes(outgoing, requestId) { nodeId ->
+                            conversationRepo.getHistoryNodes(conversationId, listOf(nodeId)).singleOrNull()
+                        }
+                    })
                 },
                 outputTransformers = outputTransformers,
                 tools = chatToolFactory.createConversationTools(
+                    imageRecall = imageRecall,
                     settings = settings,
                     assistant = assistant,
                     model = requestModel,
-                    legacyToolNames = conversation.currentMessages.lastOrNull()?.getTools()
+                    legacyToolNames = generationMessages.lastOrNull()?.getTools()
                         ?.filterNot { it.isExecuted }?.mapTo(mutableSetOf()) { it.toolName }.orEmpty(),
                     conversation = conversation,
                     voiceCallActive = requestMode == ChatRequestMode.VoiceCall,
-                    readChatMessages = { chatImageReferenceMessages(currentMessages, imageReferenceStepMessages) },
+                    readChatMessages = {
+                        val live = session.state.value
+                        if (session.deleted || session.getJob() !== generationJob || !generationJob.isActive ||
+                            live.assistantId != conversation.assistantId
+                        ) emptyList() else chatImageReferenceMessages(live, generationMessages, imageReferenceStepMessages)
+                    },
                 ),
             )
             var latestPrimaryMessages: List<UIMessage>? = null
@@ -1436,18 +1409,9 @@ class ChatService(
                             val chunkMessages = chunk.messages
                             timing?.firstText("generation_text_received", chunkMessages.lastOrNull())
                             latestPrimaryMessages = chunkMessages
-                            val projectedMessages = chunkMessages
-                            speechReply?.publish(projectedMessages)
-                            session.updateGenerationState(generationJob) { currentConversation ->
-                                val updatedConversation = streamProjection.publish(
-                                    conversation = currentConversation,
-                                    messages = projectedMessages,
-                                    nowNanos = System.nanoTime(),
-                                )
-                                if (updatedConversation !== currentConversation) {
-                                    timing?.firstText("text_state_published", projectedMessages.last())
-                                }
-                                updatedConversation
+                            speechReply?.publish(chunkMessages)
+                            streamProjection.publishStreaming(this, session, generationJob, chunkMessages) { published ->
+                                timing?.firstText("text_state_published", published)
                             }
 
                             if (!voiceCallFailureReported && requestMode == ChatRequestMode.Normal && chunkMessages.any { message ->
@@ -1478,27 +1442,13 @@ class ChatService(
             }
 
             if (requestMode == ChatRequestMode.Normal) {
-                compressionDiagnostics.record(
-                    conversationId = conversationId,
-                    stage = "voice_reply.materialize.before",
-                    conversation = getConversationFlow(conversationId).value,
-                    details = "generationBaseMessages=${generationBaseMessageIds.size}",
-                )
-                val materializationInspection = inspectChatVoiceReplyMaterialization(
-                    conversation = getConversationFlow(conversationId).value,
-                    generationBaseMessageIds = generationBaseMessageIds,
-                )
-                compressionDiagnostics.record(
-                    conversationId = conversationId,
-                    stage = "voice_reply.materialize.target",
-                    conversation = getConversationFlow(conversationId).value,
-                    details = materializationInspection.toDiagnosticDetails(),
-                )
+
                 try {
                     val materializationBase = getConversationFlow(conversationId).value
                     chatVoiceReplyMaterializer.materialize(
                         conversation = materializationBase,
                         diagnostics = voiceDiagnostics,
+                        onTranscript = saveVoiceReplyTranscript,
                         generationBaseMessageIds = generationBaseMessageIds,
                         settings = settings,
                         onUpdate = { result ->
@@ -1520,25 +1470,22 @@ class ChatService(
                     )
                 } catch (error: Throwable) {
                     if (error !is CancellationException) {
-                        compressionDiagnostics.record(
-                            conversationId = conversationId,
-                            stage = "voice_reply.materialize.exception",
-                            conversation = getConversationFlow(conversationId).value,
-                            details = "type=${error.javaClass.simpleName}",
-                        )
+                        compressionDiagnostics.recordFailure("voice_materialization", error)
                     }
                     throw error
                 }
-                compressionDiagnostics.record(
-                    conversationId = conversationId,
-                    stage = "voice_reply.materialize.after",
-                    conversation = getConversationFlow(conversationId).value,
-                )
+
                 if (assistant.enableStickers) {
                     session.bindNewStickers(
                         generationJob, settingsStore, generationBaseMessageIds, generationMessages.lastOrNull(),
                         latestPrimaryMessages.orEmpty(), assistant.id, providerManager, appScope, context.filesDir, context.cacheDir,
                     )
+                }
+                if (latestPrimaryMessages != null) {
+                    replyId = session.state.value.currentMessages.lastOrNull {
+                        (it.id !in generationBaseMessageIds || it.id == initialAssistantId) &&
+                            it.isNewChatReply(initialAssistantId, initialAssistantParts)
+                    }?.id
                 }
             }
         }.onFailure {
@@ -1563,7 +1510,8 @@ class ChatService(
 
             val contextLimit = requestMode == ChatRequestMode.Normal && it.isCompressionContextLimit()
             addError(
-                it, conversationId, title = context.getString(R.string.error_title_generation),
+                it, conversationId,
+                title = if (it.audioInputExplanation() != null) "语音输入" else context.getString(R.string.error_title_generation),
                 solution = ChatErrorSolution.CompressContext.takeIf { contextLimit },
                 suggestedContextTokens = if (contextLimit) it.extractReportedContextLimitTokens() else null,
             )
@@ -1575,11 +1523,11 @@ class ChatService(
             }
             onVoiceCallVisualSendStatus?.invoke(VoiceCallVisualSendStatus.COMPLETED)
             val finalConversation = getConversationFlow(conversationId).value
-            speechReply?.publish(finalConversation.currentMessages)
+            speechReply?.refreshFinal(finalConversation.currentMessages)
             speechReply?.finish()
             timing?.mark("speech_input_finished")
             timing?.mark("conversation_save_started")
-            persistConversation(conversationId)
+            conversationPersistence.persistConversation(conversationId, generationJob, replyId)
             timing?.mark("conversation_save_finished")
             if (requestMode == ChatRequestMode.Normal && voiceCallRuntimeState == VoiceCallRuntimeState.INACTIVE) {
                 finalConversation.currentMessages.lastOrNull()?.getTools()?.firstOrNull {
@@ -1783,6 +1731,16 @@ class ChatService(
         appendLine()
     }
 
+    private suspend fun Conversation.withSelectedImage(quote: MessageQuote): Conversation {
+        val source = quote.sourceNodeId ?: return this
+        if (!hasUnloadedCompressedNodes || quote.sourceConversationId != id ||
+            source !in compressedMessageNodeIds || messageNodes.any { it.id == source }
+        ) return this
+        val node = conversationRepo.getHistoryNodes(id, listOf(source)).singleOrNull() ?: return this
+        // This detached lookup must never enter session state or a tool's searchable history.
+        return copy(messageNodes = listOf(node) + messageNodes)
+    }
+
     private fun checkInvalidMessages(conversationId: Uuid) {
         sessions[conversationId]?.updateInitializedState(Conversation::repairInvalidMessageNodes)
     }
@@ -1824,7 +1782,7 @@ class ChatService(
                     UIMessage.user(
                         prompt = settings.titlePrompt.applyPlaceholders(
                             "locale" to Locale.getDefault().displayName,
-                            "content" to conversation.currentMessages
+                            "content" to conversation.messagesForGeneration()
                                 .takeLast(4).joinToString("\n\n") { it.summaryAsText() })
                     ),
                 ),
@@ -1835,7 +1793,7 @@ class ChatService(
             )
 
             // 生成完，conversation可能不是最新了，因此需要重新获取
-            updateStoredConversation(conversationId) { current ->
+            conversationPersistence.updateStoredConversation(conversationId, metadataOnly = true) { current ->
                 if (!force && current.title.isNotBlank()) current else current.copy(
                     title = result.choices[0].message?.toText()?.trim() ?: "",
                 )
@@ -1870,7 +1828,7 @@ class ChatService(
                     UIMessage.user(
                         settings.suggestionPrompt.applyPlaceholders(
                             "locale" to Locale.getDefault().displayName,
-                            "content" to conversation.currentMessages
+                            "content" to conversation.messagesForGeneration()
                                 .takeLast(8).joinToString("\n\n") { it.summaryAsText() }),
                     )
                 ),
@@ -1883,7 +1841,7 @@ class ChatService(
                 result.choices[0].message?.toText()?.split("\n")?.map { it.trim() }
                     ?.filter { it.isNotBlank() } ?: emptyList()
 
-            updateStoredConversation(conversationId) { current ->
+            conversationPersistence.updateStoredConversation(conversationId, metadataOnly = true) { current ->
                 current.copy(chatSuggestions = suggestions.take(10))
             }
         }.onFailure {
@@ -1893,19 +1851,125 @@ class ChatService(
 
     // ---- 压缩对话历史 ----
 
+    internal suspend fun upsertMcpTaskRecord(
+        conversationId: Uuid,
+        assistant: Assistant,
+        taskId: String,
+        replyMessage: UIMessage?,
+        canUpdate: (McpTaskRecord?) -> Boolean,
+        canDeliver: () -> Boolean,
+        transform: (McpTaskRecord?, Boolean) -> McpTaskRecord,
+    ) = conversationPersistence.upsertMcpTaskRecord(
+        conversationId, assistant, taskId, replyMessage, canUpdate, canDeliver, transform,
+    )
+
+    internal fun notifyMcpTaskReply(
+        conversationId: Uuid,
+        assistant: Assistant,
+        reply: UIMessage,
+        continuesReplyGroup: Boolean,
+    ): String {
+        if (!settingsStore.settingsFlow.value.displaySetting.enableNotificationOnMessageGeneration) return "disabled"
+        if (unreadTracker.isConversationVisible(conversationId)) return "visible"
+        // Notification failure must not cause a committed round to be retried.
+        return try {
+            val sender = assistant.name.ifBlank { context.getString(R.string.assistant_page_default_assistant) }
+            if (NotificationUtil.notifyMcpTaskReply(context, conversationId, sender, reply.toText(), continuesReplyGroup)) {
+                "sent"
+            } else "permission_denied"
+        } catch (_: Exception) {
+            "failed"
+        }
+    }
+
+    internal suspend fun finishMcpTaskRecord(conversationId: Uuid, taskId: String) {
+        var closed: McpTaskRecord? = null
+        conversationPersistence.updateStoredConversation(conversationId, taskId = taskId) { current ->
+            val task = current.standaloneMcpTaskRecord(taskId)
+            if (task == null || !task.active) current else {
+                val ended = task.copy(active = false, endedAtMs = System.currentTimeMillis())
+                closed = ended
+                current.withMcpTaskRecord(ended)
+            }
+        }
+        val task = closed ?: return
+        if (task.summaryEdited || (task.steps.isEmpty() && task.rollingNotes.isEmpty() &&
+                task.archivedNotes.isEmpty() && task.archivedActions.isEmpty())) return
+        appScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            compressTask(conversationId, taskId, expected = task)
+        }
+    }
+
+    suspend fun compressMcpTaskRecord(
+        conversationId: Uuid,
+        taskId: String,
+        force: Boolean = false,
+        expected: McpTaskRecord? = null,
+    ): Result<Unit> = compressTask(conversationId, taskId, expected, force)
+
+    private suspend fun compressTask(
+        conversationId: Uuid,
+        taskId: String,
+        expected: McpTaskRecord?,
+        force: Boolean = false,
+    ): Result<Unit> = taskSummaryJobs.runOnce(conversationId, taskId) {
+        withContext(Dispatchers.IO) {
+            val session = getOrCreateSession(conversationId)
+            // Loading a background window must not switch the foreground assistant.
+            val base = session.withRefSuspend {
+                val stored = session.initializeState { checkNotNull(conversationPersistence.loadPersistedConversation(session, allowPartial = true)) }
+                stored.copy(messageNodes = stored.visibleMessageNodes)
+            }
+            summarizeMcpTaskRecord(
+                base, taskId, expected,
+                force = force,
+                generate = { task, stats ->
+                    val settings = settingsStore.settingsFlow.first()
+                    val assistant = checkNotNull(settings.getAssistantById(base.assistantId))
+                    providerManager.generateMcpTaskSummary(
+                        settings, task, CompressionSpeakers.from(settings.displaySetting.userNickname, assistant.name),
+                        compressionReferences(settings, assistant, base),
+                        settings.findModelById(assistant.chatModelId ?: settings.chatModelId),
+                        force, stats,
+                    )
+                },
+                save = { update -> conversationPersistence.saveMcpTaskSummary(conversationId, taskId, update) },
+                report = { task, success, stats -> reportTaskSummary(conversationId, task, success, stats) },
+            )
+        }
+    }
+
+    suspend fun updateMcpTaskRecordSummary(conversationId: Uuid, taskId: String, summary: String) {
+        conversationPersistence.saveMcpTaskSummary(conversationId, taskId) { current ->
+            val task = checkNotNull(current.standaloneMcpTaskRecord(taskId)) { "任务记录不存在" }
+            current.withMcpTaskRecord(task.withTaskSummary(summary, edited = true))
+        }
+    }
+
+    suspend fun deleteMcpTaskRecord(conversationId: Uuid, taskId: String) {
+        mutateConversation(conversationId) { current ->
+            current.copy(messageNodes = current.messageNodes.filterNot {
+                it.currentMessage.mcpTaskRecord()?.taskId == taskId
+            })
+        }
+    }
+
     suspend fun compressVoiceCallRecord(
         conversationId: Uuid,
         callId: String,
     ): Result<Unit> = runCatching {
         val settings = settingsStore.settingsFlow.first()
         initializeConversation(conversationId)
-        val base = getConversationFlow(conversationId).value
-        val record = base.standaloneVoiceCallRecord(callId)
+        val base = getConversationFlow(conversationId).value.let {
+            it.withEffectiveTime(settings.getAssistantById(it.assistantId))
+        }
+        val visible = base.copy(messageNodes = base.visibleMessageNodes)
+        val record = visible.standaloneVoiceCallRecord(callId)
             ?: throw IllegalStateException("通话记录不存在或不可压缩")
         if (!record.summary.isNullOrBlank()) return@runCatching
 
         val messageIds = record.messageIds
-        val callMessages = base.currentMessages.filter { message ->
+        val callMessages = visible.currentMessages.filter { message ->
             message.id.toString() in messageIds &&
                 (message.role == MessageRole.USER || message.role == MessageRole.ASSISTANT)
         }
@@ -1921,10 +1985,12 @@ class ChatService(
         currentCoroutineContext().ensureActive()
         var saved = false
         mutateConversation(conversationId) { current ->
-            val latestRecord = current.standaloneVoiceCallRecord(callId)
-            if (current.compressionTimeMode != base.compressionTimeMode || latestRecord == null || !latestRecord.summary.isNullOrBlank() ||
+            val latestVisible = current.copy(messageNodes = current.visibleMessageNodes)
+            val latestRecord = latestVisible.standaloneVoiceCallRecord(callId)
+            if (current.withEffectiveTime(settingsStore.settingsFlow.value.getAssistantById(current.assistantId)).compressionTimeMode != base.compressionTimeMode ||
+                latestRecord == null || !latestRecord.summary.isNullOrBlank() ||
                 latestRecord.messageIds != messageIds ||
-                current.currentMessages.filter { it.id.toString() in messageIds &&
+                latestVisible.currentMessages.filter { it.id.toString() in messageIds &&
                     (it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT)
                 } != callMessages
             ) {
@@ -1998,19 +2064,34 @@ class ChatService(
                 }
             }
         }
-        compressionDiagnostics.record(conversationId, "compress.undo", getConversationFlow(conversationId).value)
+
         Unit
-    }.onFailure { if (it is CancellationException) throw it }
+    }.onFailure {
+        if (it is CancellationException) throw it
+        compressionDiagnostics.recordFailure("compression_failed", it)
+    }
+
+    // Legacy archives without undo evidence need one local reconciliation before
+    // creating a verifiable undo point. They never become model input.
+    private suspend fun prepareSummaryBase(session: ConversationSession): Conversation {
+        val current = session.initializeState {
+            checkNotNull(conversationPersistence.loadPersistedConversation(session, allowPartial = true))
+        }
+        if (current.hasUnloadedCompressedNodes &&
+            current.compressionUndoSnapshot?.sourceFingerprints?.keys?.containsAll(current.compressedMessageNodeIds) != true
+        ) ensureFullHistoryLoaded(session.id)
+        return session.state.value
+    }
 
     suspend fun deduplicateCompressedSummary(conversationId: Uuid): Result<String> = withContext(Dispatchers.IO) {
         val session = getOrCreateSession(conversationId)
         session.withRefSuspend {
-            var details = ""
             val outcome = runCatching {
-                val base = session.initializeState { checkNotNull(conversationPersistence.loadPersistedConversation(session)) }
-                val summary = requireNotNull(base.compressedSummary?.takeIf { it.isNotBlank() })
+                val stored = prepareSummaryBase(session)
                 val settings = settingsStore.settingsFlowRaw.first()
-                val assistant = checkNotNull(settings.getAssistantById(base.assistantId))
+                val assistant = checkNotNull(settings.getAssistantById(stored.assistantId))
+                val base = stored.withEffectiveTime(assistant)
+                val summary = requireNotNull(base.compressedSummary?.takeIf { it.isNotBlank() })
                 val speakers = CompressionSpeakers.from(settings.displaySetting.userNickname, assistant.name)
                 compressionMemoryWriter.withMemoryLock(assistant.id) {
                     check(session.state.value.compressionUndoSnapshot?.memoryRollbackPending != true) {
@@ -2020,21 +2101,21 @@ class ChatService(
                     val result = compressionWorkflow(settings, assistant, speakers, base.compressionTimeMode).deduplicate(
                         summary, base.compressedSummaryStateJson, known,
                     )
-                    details = result.diagnosticDetails()
+
                     currentCoroutineContext().ensureActive()
-                    mutateConversation(conversationId) { latest ->
-                        checkNotNull(latest.withCleanedSummary(base, result.summary, result.stateJson)?.withCompressionUndoSnapshotFrom(base)) {
+                    conversationPersistence.updateSummary(conversationId) { latest ->
+                        val current = latest.withEffectiveTime(settingsStore.settingsFlow.value.getAssistantById(latest.assistantId))
+                        checkNotNull(current.withCleanedSummary(base, result.summary, result.stateJson)?.withCompressionUndoSnapshotFrom(base)) {
                             "Conversation summary changed during cleanup"
                         }
                     }
                     result.summary
                 }
             }
-            compressionDiagnostics.record(
-                conversationId, "compress.clean_summary", session.state.value,
-                details = "saved=${outcome.isSuccess} $details",
-            )
-            outcome.onFailure { if (it is CancellationException) throw it }
+            outcome.onFailure {
+                if (it is CancellationException) throw it
+                compressionDiagnostics.recordFailure("compression_failed", it)
+            }
         }
     }
 
@@ -2043,30 +2124,25 @@ class ChatService(
         additionalPrompt: String,
         targetTokens: Int,
         keepRecentMessages: Int = 32,
-        autoCompressConfig: AutoCompressConfig? = null,
         compressVisibleNodes: Boolean = true,
         protectedTrailingNodeCount: Int = 0,
+        taskCutoff: UIMessage? = null,
     ): Result<Unit> = runCatching {
-        val settings = settingsStore.settingsFlow.first()
         initializeConversation(conversationId)
-        ensureFullHistoryLoaded(conversationId)
-        val compressionBase = getConversationFlow(conversationId).value.normalizeCompressionState()
+        val settings = settingsStore.settingsFlowRaw.first()
+        val stored = prepareSummaryBase(getOrCreateSession(conversationId)).normalizeCompressionState()
+        val compressionAssistant = checkNotNull(settings.getAssistantById(stored.assistantId))
+        val compressionBase = stored.withEffectiveTime(compressionAssistant)
         val expectedSummary = compressionBase.compressedSummary
-        val expectedCompressedNodeIds = compressionBase.activeCompressedMessageNodeIds
-        compressionDiagnostics.record(
-            conversationId = conversationId,
-            stage = "compress.start",
-            conversation = compressionBase,
-            details = "targetTokens=$targetTokens keepRecent=$keepRecentMessages",
-        )
-        val compressionAssistant = checkNotNull(settings.getAssistantById(compressionBase.assistantId))
+        val expectedCompressedNodeIds = compressionBase.compressionContextNodeIds
+
         val speakers = CompressionSpeakers.from(settings.displaySetting.userNickname, compressionAssistant.name)
 
         val visibleNodes = compressionBase.visibleMessageNodes
         val effectiveKeepRecentMessages = effectiveCompressionKeepRecentMessages(keepRecentMessages)
             .coerceAtLeast(protectedTrailingNodeCount)
 
-        val selection = compressionBase.selectCompressionHistory(effectiveKeepRecentMessages, compressVisibleNodes)
+        val selection = compressionBase.selectCompressionHistory(effectiveKeepRecentMessages, compressVisibleNodes, taskCutoff)
         val nodesToCompress = selection.nodes
         val messagesToCompress = selection.messages
         if (messagesToCompress.isEmpty()) {
@@ -2077,15 +2153,21 @@ class ChatService(
         }) { "Cannot compress messages with unfinished tools" }
         val protectedIds = visibleNodes.takeLast(protectedTrailingNodeCount.coerceAtLeast(0)).mapTo(mutableSetOf()) { it.id }
         require(nodesToCompress.none { it.id in protectedIds }) { "Cannot compress the active turn" }
-        val summaryRange = if (compressionBase.compressionTimeMode == me.rerere.rikkahub.data.model.CompressionTimeMode.STORY_TIME) "unspecified story time" else compressionBase.messageNodes
-            .filter { it.id in expectedCompressedNodeIds }
-            .map { it.currentMessage.createdAt.date }
-            .let { dates -> if (dates.isEmpty()) "unknown" else "${dates.min()} to ${dates.max()}" }
+        val summaryRange = when {
+            compressionBase.compressionTimeMode == me.rerere.rikkahub.data.model.CompressionTimeMode.STORY_TIME -> "unspecified story time"
+            compressionBase.hasUnloadedCompressedNodes -> compressionBase.compressionUndoSnapshot?.let {
+                if (it.firstDate != null && it.lastDate != null) "${it.firstDate} to ${it.lastDate}" else null
+            } ?: "unknown"
+            else -> compressionBase.messageNodes.filter { it.id in expectedCompressedNodeIds }
+                .map { it.currentMessage.createdAt.date }
+                .let { dates -> if (dates.isEmpty()) "unknown" else "${dates.min()} to ${dates.max()}" }
+        }
         val compressionToday = kotlin.time.Clock.System.now()
             .toLocalDateTime(kotlinx.datetime.TimeZone.currentSystemDefault()).date
         val compressionBudget = resolveCompressionContextBudget(
             settings,
             settings.findModelById(compressionAssistant.chatModelId ?: settings.chatModelId),
+            compressionAssistant.compressionFor(compressionBase),
         )
         val maxInputTokens = minOf(
             COMPRESSION_FACT_INPUT_TOKENS,
@@ -2137,18 +2219,17 @@ class ChatService(
                     }
                 }
                 val summaryForPrompt = compressionResult.summary
-                compressionDiagnostics.record(
-                    conversationId, "compress.generated", compressionBase,
-                    details = compressionResult.diagnosticDetails(),
-                )
+
                 currentCoroutineContext().ensureActive()
                 withContext(NonCancellable) {
                     var accepted = false
-                    mutateConversation(conversationId) { latest ->
+                    conversationPersistence.updateSummary(conversationId) { latest ->
                         if (latest.assistantId != compressionBase.assistantId ||
                             latest.customSystemPrompt != compressionBase.customSystemPrompt
-                        ) return@mutateConversation latest
-                        val updated = latest.withCompressionResultIfBaseUnchanged(
+                        ) return@updateSummary latest
+                        val currentAssistant = settingsStore.settingsFlow.value.getAssistantById(latest.assistantId)
+                        val current = latest.withEffectiveTime(currentAssistant)
+                        val updated = current.withCompressionResultIfBaseUnchanged(
                             expectedSummary = expectedSummary,
                             expectedTimeMode = compressionBase.compressionTimeMode,
                             expectedCompressedNodeIds = expectedCompressedNodeIds,
@@ -2156,9 +2237,9 @@ class ChatService(
                             expectedSummaryStateJson = compressionBase.compressedSummaryStateJson,
                             newSummaryStateJson = compressionResult.stateJson,
                             nodeIdsToCompress = nodeIdsToCompress,
-                            newAutoCompressConfig = autoCompressConfig?.copy(keepRecentMessages = effectiveKeepRecentMessages),
+                            newAutoCompressConfig = null,
                             expectedMessages = nodesToCompress.associate { it.id to it.currentMessage },
-                        ) ?: return@mutateConversation latest
+                        ) ?: return@updateSummary latest
                         accepted = true
                         updated.copy(
                             chatSuggestions = emptyList(),
@@ -2168,7 +2249,7 @@ class ChatService(
                     saved = accepted
                 }
                 if (!saved) {
-                    compressionDiagnostics.record(conversationId, "compress.rejected", getConversationFlow(conversationId).value)
+                    compressionDiagnostics.recordFailure("persistence")
                     return@withMemoryLock
                 }
                 if (memoryChanges.isNotEmpty()) {
@@ -2181,12 +2262,7 @@ class ChatService(
                     )
                     if (notice.hasChanges) _compressionMemoryNoticeFlow.tryEmit(notice)
                 }
-                compressionDiagnostics.record(
-                    conversationId = conversationId,
-                    stage = "compress.saved",
-                    conversation = getConversationFlow(conversationId).value,
-                    details = compressionResult.diagnosticDetails(),
-                )
+
             } finally {
                 if (!saved && memoryChanges.isNotEmpty()) withContext(NonCancellable) {
                     runCatching { compressionMemoryWriter.rollback(memoryChanges) }.onFailure {
@@ -2195,22 +2271,19 @@ class ChatService(
                 }
             }
         }
-    }
+    }.onFailure { compressionDiagnostics.recordFailure("compression_failed", it) }
 
     private suspend fun autoCompressConversationIfNeeded(
         conversationId: Uuid,
         conversation: Conversation,
+        taskCutoff: UIMessage? = null,
     ) {
         val settings = settingsStore.settingsFlow.first()
         val assistant = settings.getAssistantById(conversation.assistantId) ?: settings.getCurrentAssistant()
         if (assistant.contextMessageLimitEnabled) return
-        val config = if (assistant.allowConversationSystemPrompt) {
-            conversation.autoCompressConfig
-        } else {
-            assistant.autoCompressConfig
-        }
+        val config = assistant.compressionFor(conversation)
         val chatModel = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
-        val budget = resolveCompressionContextBudget(settings, chatModel)
+        val budget = resolveCompressionContextBudget(settings, chatModel, config)
         val fixedOverheadTokens = estimateStaticContextOverheadTokens(settings, assistant, conversation)
         val plan = autoCompressionPlan(
             conversation,
@@ -2226,12 +2299,8 @@ class ChatService(
             additionalPrompt = config?.additionalPrompt.orEmpty(),
             targetTokens = config?.targetTokens ?: 2000,
             keepRecentMessages = keepRecentMessages,
-            autoCompressConfig = if (assistant.allowConversationSystemPrompt) {
-                config?.copy(keepRecentMessages = keepRecentMessages)
-            } else {
-                null
-            },
             compressVisibleNodes = plan.compressVisibleNodes,
+            taskCutoff = taskCutoff,
         ).onFailure {
             if (it is CancellationException) throw it
             // 自动压缩是后台优化：失败时只记录日志、跳过本次压缩，不弹错误卡片打断聊天。
@@ -2385,7 +2454,7 @@ class ChatService(
 
     suspend fun bindEmergentMemoryLorebook(base: Conversation, assistant: Assistant, bookId: Uuid) {
         val ownerKey = base.emergentMemoryTarget(assistant).ownerKey
-        updateStoredConversation(base.id) { latest ->
+        conversationPersistence.updateStoredConversation(base.id, metadataOnly = true) { latest ->
             if (latest.assistantId == assistant.id && latest.customSystemPrompt == base.customSystemPrompt &&
                 latest.emergentMemoryTarget(assistant).ownerKey == ownerKey
             ) {
@@ -2403,7 +2472,7 @@ class ChatService(
     suspend fun persistConversation(conversationId: Uuid) = conversationPersistence.persistConversation(conversationId)
 
     private suspend fun updateStoredConversation(conversationId: Uuid, update: (Conversation) -> Conversation) =
-        conversationPersistence.updateStoredConversation(conversationId, update)
+        conversationPersistence.updateStoredConversation(conversationId, update = update)
 
     suspend fun appendExternalMessage(
         conversationId: Uuid,
@@ -2687,7 +2756,10 @@ class ChatService(
                         messages = node.messages.map { message ->
                             if (message.id == messageId) {
                                 message.updateChatVoiceReplySegment(segmentIndex) { segment ->
-                                    segment.copy(translation = translationText?.takeIf { it.isNotBlank() })
+                                    segment.copy(
+                                        translation = translationText?.takeIf { it.isNotBlank() },
+                                        hasInlineTranslation = false,
+                                    )
                                 }
                             } else {
                                 message
@@ -2740,19 +2812,12 @@ class ChatService(
         conversationId: Uuid,
         messageId: Uuid
     ): Conversation {
+        initializeConversation(conversationId)
         val currentConversation = getConversationFlow(conversationId).value
-        val targetNodeIndex = currentConversation.messageNodes.indexOfFirst { node ->
-            node.messages.any { it.id == messageId }
-        }
-        if (targetNodeIndex == -1) {
-            throw NoSuchElementException("Message not found")
-        }
-        compressionDiagnostics.record(
-            conversationId = conversationId,
-            stage = "fork.before",
-            conversation = currentConversation,
-            details = "targetIndex=" + targetNodeIndex,
-        )
+        val prefix = currentConversation.forkPrefix(messageId)
+        val forkCompressionState = currentConversation.compressionStateForFork(prefix.last().id)
+        val forkId = Uuid.random()
+        val newIds = prefix.associate { it.id to Uuid.random() }
 
         val copiedFiles = mutableMapOf<String, String>()
         fun copyForkFile(url: String): String {
@@ -2763,14 +2828,17 @@ class ChatService(
                 }.toString()
             }
         }
-        val copiedNodePairs = try {
-            currentConversation.messageNodes
-            .subList(0, targetNodeIndex + 1)
-            .map { sourceNode ->
-                sourceNode.id to sourceNode.copy(
-                    id = Uuid.random(),
+        val copiedNodes = try {
+            prefix.map { sourceNode ->
+                sourceNode.copy(
+                    id = newIds.getValue(sourceNode.id),
                     messages = sourceNode.messages.map { message ->
-                        message.copyWithForkedFiles(::copyForkFile)
+                        val forked = message.copyWithForkedFiles(::copyForkFile).snapshotMcpTaskForFork()
+                        val quote = forked.quote
+                        if (quote?.sourceConversationId != currentConversation.id) forked
+                        else forked.copy(quote = quote.sourceNodeId?.let { newIds[it] }?.let {
+                            quote.copy(sourceConversationId = forkId, sourceNodeId = it)
+                        })
                     }
                 )
             }
@@ -2778,18 +2846,8 @@ class ChatService(
             filesManager.deleteChatFiles(copiedFiles.values.map { it.toUri() })
             throw error
         }
-        val copiedNodeIdsBySourceId = copiedNodePairs.associate { (sourceNodeId, copiedNode) ->
-            sourceNodeId to copiedNode.id
-        }
-        val copiedNodes = copiedNodePairs.map { it.second }
-        val targetNodeId = currentConversation.messageNodes[targetNodeIndex].id
-        val forkCompressionState = currentConversation.compressionStateForFork(
-            targetNodeId = targetNodeId,
-            copiedNodeIdsBySourceId = copiedNodeIdsBySourceId,
-        )
-
         val forkConversation = Conversation(
-            id = Uuid.random(),
+            id = forkId,
             assistantId = currentConversation.assistantId,
             messageNodes = copiedNodes,
             customSystemPrompt = currentConversation.customSystemPrompt,
@@ -2804,20 +2862,7 @@ class ChatService(
         )
 
         mutateConversation(forkConversation.id) { forkConversation }
-        compressionDiagnostics.record(
-            conversationId = conversationId,
-            stage = "fork.completed",
-            conversation = currentConversation,
-            details = "forkId=" + forkConversation.id +
-                " copiedNodes=" + copiedNodes.size +
-                " mappedCompressed=" + forkCompressionState.compressedNodeIds.size,
-        )
-        compressionDiagnostics.record(
-            conversationId = forkConversation.id,
-            stage = "fork.created",
-            conversation = forkConversation,
-            details = "sourceId=" + conversationId + " targetIndex=" + targetNodeIndex,
-        )
+
         return forkConversation
     }
 

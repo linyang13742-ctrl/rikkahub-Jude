@@ -2,10 +2,13 @@ package me.rerere.rikkahub.personal.heartbeat
 
 import android.database.sqlite.SQLiteException
 import me.rerere.ai.util.HttpException
+import me.rerere.common.http.PrivateHttpFailure
 import me.rerere.common.http.privateFailureStatusCode
 import kotlinx.coroutines.TimeoutCancellationException
 import java.nio.file.FileSystemException
+import java.io.EOFException
 import java.net.ConnectException
+import kotlinx.coroutines.CancellationException
 import java.net.NoRouteToHostException
 import java.net.SocketException
 import java.net.SocketTimeoutException
@@ -14,6 +17,20 @@ import java.util.concurrent.TimeoutException
 import javax.net.ssl.SSLException
 
 object HeartbeatFailureClassifier {
+    internal fun isRetryableDisconnect(error: Throwable): Boolean {
+        val chain = error.causeChain().toList()
+        val rejected = chain.any {
+            it is CancellationException || (it is PrivateHttpFailure && it.statusCode in 400..599) ||
+                (it is HttpException && ((it.statusCode ?: 0) in 400..599 || it.providerCode != null || it.providerType != null))
+        }
+        if (rejected) return false
+        // ConnectException and NoRouteToHostException are both SocketExceptions.
+        return chain.any {
+            it is SSLException || it is EOFException || it is SocketException ||
+                it is UnknownHostException || it is SocketTimeoutException
+        }
+    }
+
     fun classify(error: Throwable): HeartbeatRunReason {
         val causes = error.causeChain().toList()
         val providerErrors = causes.filterIsInstance<HttpException>()
@@ -65,7 +82,7 @@ object HeartbeatFailureClassifier {
                     it is NoRouteToHostException
             } -> HeartbeatRunReason.NETWORK_UNAVAILABLE
             causes.any { it is SSLException } -> HeartbeatRunReason.SECURE_CONNECTION_FAILURE
-            causes.any { it is SocketException } -> HeartbeatRunReason.NETWORK_TRANSPORT_FAILURE
+            causes.any { it is SocketException || it is EOFException } -> HeartbeatRunReason.NETWORK_TRANSPORT_FAILURE
             else -> HeartbeatRunReason.GENERATION_FAILURE
         }
     }

@@ -13,6 +13,12 @@ import androidx.core.net.toUri
 import me.rerere.ai.ui.UIMessagePart
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.net.URI
+import java.nio.file.Files
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.Base64 as JavaBase64
+import java.util.concurrent.TimeUnit
 
 private val supportedTypes = setOf(
     "image/jpeg",
@@ -30,6 +36,11 @@ data class EncodedAudio(
     val base64: String,
     val mimeType: String,
     val format: String,
+)
+
+data class EncodedMedia(
+    val base64: String,
+    val mimeType: String,
 )
 
 internal enum class ExifTransformType {
@@ -58,7 +69,70 @@ internal fun mapExifOrientationToTransform(orientation: Int): ExifTransformType 
     else -> ExifTransformType.NONE
 }
 
+private val imageFileEncoder = ImageFileEncoder()
+
+internal class ImageFileEncoder(
+    private val maxEntries: Int = 16,
+    private val maxBase64Chars: Int = 4 * 1024 * 1024,
+    private val encode: (File) -> EncodedImage = { file ->
+        val (payload, mimeType) = file.compressAndEncode(file.guessMimeType().getOrThrow())
+        EncodedImage(payload, mimeType)
+    },
+) {
+    private data class Key(val canonicalPath: String, val size: Long, val lastModifiedNanos: Long)
+
+    private val cache = LinkedHashMap<Key, EncodedImage>(16, 0.75f, true)
+    // 按路径分组，避免重复解码同一张图，也避免压缩期间持有全局缓存锁。
+    private val encodeLocks = Array(16) { Any() }
+
+    fun encodeBase64(file: File, withPrefix: Boolean): EncodedImage {
+        val image = load(file)
+        return if (withPrefix) image.copy(base64 = "data:${image.mimeType};base64,${image.base64}") else image
+    }
+
+    private fun load(file: File): EncodedImage {
+        val canonical = try {
+            file.canonicalFile
+        } catch (_: IOException) {
+            return encode(file)
+        }
+        val lock = encodeLocks[(canonical.hashCode() and Int.MAX_VALUE) % encodeLocks.size]
+        synchronized(lock) {
+            val key = canonical.cacheKey() ?: return encode(canonical)
+            synchronized(cache) { cache[key] }?.let { return it }
+            val image = encode(canonical)
+            // 编码过程中被覆盖的文件不能把新内容写入旧版本的缓存。
+            if (image.base64.length in 1..maxBase64Chars && key == canonical.cacheKey()) {
+                store(key, image)
+            }
+            return image
+        }
+    }
+
+    private fun store(key: Key, image: EncodedImage) = synchronized(cache) {
+        cache[key] = image
+        var chars = cache.values.sumOf { it.base64.length }
+        val oldest = cache.values.iterator()
+        while (cache.size > maxEntries || chars > maxBase64Chars) {
+            chars -= oldest.next().base64.length
+            oldest.remove()
+        }
+    }
+
+    private fun File.cacheKey(): Key? = try {
+        val attrs = Files.readAttributes(toPath(), BasicFileAttributes::class.java)
+        if (attrs.isRegularFile) Key(path, attrs.size(), attrs.lastModifiedTime().to(TimeUnit.NANOSECONDS)) else null
+    } catch (_: IOException) {
+        null
+    }
+}
+
 fun UIMessagePart.Image.encodeBase64(withPrefix: Boolean = true): Result<EncodedImage> = runCatching {
+    // A locked history thumbnail must still work if the original has since been removed.
+    historicalThumbnailBase64?.let { jpeg ->
+        require(jpeg.isNotEmpty()) { "Empty historical image thumbnail" }
+        return@runCatching EncodedImage(if (withPrefix) "data:image/jpeg;base64,$jpeg" else jpeg, "image/jpeg")
+    }
     when {
         this.url.startsWith("file://") -> {
             val filePath =
@@ -67,19 +141,24 @@ fun UIMessagePart.Image.encodeBase64(withPrefix: Boolean = true): Result<Encoded
             if (!file.exists()) {
                 throw IllegalArgumentException("File does not exist: ${this.url}")
             }
-            val mimeType = file.guessMimeType().getOrThrow()
-            // 统一进行压缩处理
-            val (encoded, outputMimeType) = file.compressAndEncode(mimeType)
-            EncodedImage(
-                base64 = if (withPrefix) "data:$outputMimeType;base64,$encoded" else encoded,
-                mimeType = outputMimeType
-            )
+            imageFileEncoder.encodeBase64(file, withPrefix)
         }
 
-        this.url.startsWith("data:") -> {
-            // 从 data URL 提取 mime type
-            val mimeType = url.substringAfter("data:").substringBefore(";")
-            EncodedImage(base64 = url, mimeType = mimeType)
+        url.startsWith("data:", ignoreCase = true) -> {
+            val comma = url.indexOf(',')
+            val header = url.substring(5, if (comma >= 0) comma else url.length)
+            val mimeType = header.substringBefore(';').trim().lowercase().ifEmpty { "image/jpeg" }
+            val payload = if (withPrefix) {
+                url
+            } else {
+                require(comma >= 0 && header.endsWith(";base64", ignoreCase = true)) {
+                    "Missing Base64 marker in image data URL"
+                }
+                url.substring(comma + 1).trim().also {
+                    require(it.isNotEmpty()) { "Empty image data URL payload" }
+                }
+            }
+            EncodedImage(base64 = payload, mimeType = mimeType)
         }
         this.url.startsWith("http") -> {
             // HTTP URL 无法确定 mime type，默认使用 image/png
@@ -89,7 +168,7 @@ fun UIMessagePart.Image.encodeBase64(withPrefix: Boolean = true): Result<Encoded
     }
 }
 
-fun UIMessagePart.Video.encodeBase64(withPrefix: Boolean = true): Result<String> = runCatching {
+fun UIMessagePart.Video.encodeMedia(withPrefix: Boolean = true): Result<EncodedMedia> = runCatching {
     when {
         this.url.startsWith("file://") -> {
             val filePath =
@@ -98,12 +177,84 @@ fun UIMessagePart.Video.encodeBase64(withPrefix: Boolean = true): Result<String>
             if (!file.exists()) {
                 throw IllegalArgumentException("File does not exist: ${this.url}")
             }
+            val headerBytes = file.readHeaderBytes()
+            val mimeType = guessVideoMimeType(file.name, headerBytes)
             val encoded = file.encodeToBase64Streaming()
-            if (withPrefix) "data:video/mp4;base64,$encoded" else encoded
+            EncodedMedia(
+                base64 = if (withPrefix) "data:$mimeType;base64,$encoded" else encoded,
+                mimeType = mimeType,
+            )
+        }
+
+        this.url.startsWith("data:") -> {
+            val mimeType = url.substringAfter("data:").substringBefore(";").ifBlank { "video/mp4" }
+            val payload = if (withPrefix) {
+                url
+            } else {
+                url.substringAfter("base64,", missingDelimiterValue = "")
+                    .ifBlank { throw IllegalArgumentException("Invalid video data URL") }
+            }
+            EncodedMedia(base64 = payload, mimeType = mimeType)
+        }
+
+        this.url.startsWith("http://") || this.url.startsWith("https://") -> {
+            EncodedMedia(
+                base64 = url,
+                mimeType = guessVideoMimeType(url.substringBefore('?')),
+            )
         }
 
         else -> throw IllegalArgumentException("Unsupported URL format: $url")
     }
+}
+
+fun UIMessagePart.Video.encodeBase64(withPrefix: Boolean = true): Result<String> =
+    encodeMedia(withPrefix).map { it.base64 }
+
+private fun File.readHeaderBytes(maxBytes: Int = 64): ByteArray = runCatching {
+    inputStream().use { input ->
+        val buffer = ByteArray(maxBytes)
+        val read = input.read(buffer)
+        if (read <= 0) ByteArray(0) else buffer.copyOf(read)
+    }
+}.getOrDefault(ByteArray(0))
+
+internal fun guessVideoMimeType(fileName: String, headerBytes: ByteArray? = null): String {
+    val cleanName = fileName.substringBefore('?').substringBefore('#')
+    val ext = cleanName.substringAfterLast('.', missingDelimiterValue = "").lowercase()
+    when (ext) {
+        "mp4" -> return "video/mp4"
+        "webm" -> return "video/webm"
+        "mov" -> return "video/quicktime"
+        "mkv" -> return "video/x-matroska"
+        "3gp" -> return "video/3gpp"
+        "avi" -> return "video/x-msvideo"
+        "m4v" -> return "video/x-m4v"
+    }
+    if (headerBytes != null) {
+        if (headerBytes.size >= 12 &&
+            headerBytes.copyOfRange(4, 8).toString(Charsets.US_ASCII) == "ftyp"
+        ) {
+            val brand = headerBytes.copyOfRange(8, 12).toString(Charsets.US_ASCII)
+            return if (brand == "qt  ") "video/quicktime" else "video/mp4"
+        }
+        if (headerBytes.size >= 4 &&
+            headerBytes[0] == 0x1A.toByte() &&
+            headerBytes[1] == 0x45.toByte() &&
+            headerBytes[2] == 0xDF.toByte() &&
+            headerBytes[3] == 0xA3.toByte()
+        ) {
+            val ascii = headerBytes.toString(Charsets.ISO_8859_1).lowercase()
+            return if (ascii.contains("matroska")) "video/x-matroska" else "video/webm"
+        }
+        if (headerBytes.size >= 12 &&
+            headerBytes.copyOfRange(0, 4).toString(Charsets.US_ASCII) == "RIFF" &&
+            headerBytes.copyOfRange(8, 12).toString(Charsets.US_ASCII) == "AVI "
+        ) {
+            return "video/x-msvideo"
+        }
+    }
+    return "video/mp4"
 }
 
 fun UIMessagePart.Audio.encodeAudioBase64(withPrefix: Boolean = false): Result<EncodedAudio> = runCatching {
@@ -142,7 +293,73 @@ fun UIMessagePart.Audio.encodeAudioBase64(withPrefix: Boolean = false): Result<E
 fun UIMessagePart.Audio.encodeBase64(withPrefix: Boolean = true): Result<String> =
     encodeAudioBase64(withPrefix = withPrefix).map { it.base64 }
 
-fun File.guessAudioFormat(): Pair<String, String> {
+// 失败信息会进入用户可见的错误链，不能带上本地路径或内联音频。
+class AudioEncodingException internal constructor(message: String) : IllegalStateException(message)
+
+internal fun UIMessagePart.Audio.encodeResponsesAudioUrl(): String {
+    if (url.startsWith("data:audio/", ignoreCase = true)) {
+        return normalizeResponsesAudioUrl(url)
+    }
+
+    if (!url.startsWith("file:")) throw AudioEncodingException("无法读取该音频来源，请选择本地音频文件。")
+    val file = try {
+        File(URI.create(url))
+    } catch (_: IllegalArgumentException) {
+        throw AudioEncodingException("音频文件地址无效。")
+    }
+    try {
+        if (!file.isFile) throw AudioEncodingException("音频文件不存在或无法访问。")
+        if (file.length() == 0L) throw AudioEncodingException("音频文件为空。")
+        val mime = file.detectAudioFormat()?.first
+            ?: if (file.extension.equals("webm", ignoreCase = true)) "audio/webm" else null
+        return when (mime) {
+            "audio/wav", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/webm" -> {
+                val data = ByteArrayOutputStream()
+                data.write("data:$mime;base64,".toByteArray(Charsets.US_ASCII))
+                JavaBase64.getEncoder().wrap(data).use { encoded ->
+                    file.inputStream().use { input ->
+                        if (input.copyTo(encoded) == 0L) throw AudioEncodingException("音频文件为空。")
+                    }
+                }
+                data.toString(Charsets.ISO_8859_1.name())
+            }
+            else -> {
+                val wav = decodeAudioFileToWavBytes(file)
+                    ?: throw AudioEncodingException("无法将该音频解码为 WAV，请检查文件格式。")
+                "data:audio/wav;base64,${JavaBase64.getEncoder().encodeToString(wav)}"
+            }
+        }
+    } catch (_: IOException) {
+        throw AudioEncodingException("读取音频文件失败。")
+    } catch (_: SecurityException) {
+        throw AudioEncodingException("没有权限读取音频文件。")
+    }
+}
+
+private fun normalizeResponsesAudioUrl(url: String): String {
+    val header = url.substringBefore(',', "").lowercase()
+    if (!header.endsWith(";base64")) throw AudioEncodingException("音频数据缺少 Base64 编码标记。")
+    val mime = when (header.substringAfter(':').substringBefore(';')) {
+        "audio/wav", "audio/wave", "audio/x-wav" -> "audio/wav"
+        "audio/mpeg", "audio/mp3" -> "audio/mpeg"
+        "audio/mp4", "audio/m4a", "audio/x-m4a" -> "audio/mp4"
+        "audio/ogg", "audio/opus" -> "audio/ogg"
+        "audio/webm" -> "audio/webm"
+        else -> throw AudioEncodingException("该音频数据格式无法直接发送，请换用 WAV 或 MP3。")
+    }
+    val payload = url.substringAfter(',')
+    try {
+        if (JavaBase64.getDecoder().decode(payload).isEmpty()) throw AudioEncodingException("音频数据为空。")
+    } catch (_: IllegalArgumentException) {
+        throw AudioEncodingException("音频数据的 Base64 编码无效。")
+    }
+    return "data:$mime;base64,$payload"
+}
+
+// 旧通道对无法识别的文件沿用 MP4 默认值，Responses 必须先尝试解码。
+fun File.guessAudioFormat(): Pair<String, String> = detectAudioFormat() ?: ("audio/mp4" to "mp4")
+
+private fun File.detectAudioFormat(): Pair<String, String>? {
     val header = ByteArray(16)
     val read = runCatching {
         inputStream().use { it.read(header) }
@@ -171,7 +388,7 @@ fun File.guessAudioFormat(): Pair<String, String> {
         "ogg", "oga", "opus" -> "audio/ogg" to "ogg"
         "mp3", "mpeg" -> "audio/mpeg" to "mp3"
         "flac" -> "audio/flac" to "flac"
-        else -> "audio/mp4" to "mp4"
+        else -> null
     }
 }
 
@@ -390,7 +607,9 @@ private fun File.compressAndEncode(
         val byteArrayOutputStream = ByteArrayOutputStream()
         // 强制使用 JPEG 格式，因为很多提供商不支持 webp
         Base64OutputStream(byteArrayOutputStream, Base64.NO_WRAP).use { base64Stream ->
-            normalizedBitmap.compress(Bitmap.CompressFormat.JPEG, quality, base64Stream)
+            check(normalizedBitmap.compress(Bitmap.CompressFormat.JPEG, quality, base64Stream)) {
+                "Failed to compress image"
+            }
         }
         Pair(byteArrayOutputStream.toString(Charsets.ISO_8859_1.name()), "image/jpeg")
     } finally {

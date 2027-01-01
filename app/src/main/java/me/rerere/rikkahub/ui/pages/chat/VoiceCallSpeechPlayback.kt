@@ -15,18 +15,26 @@ import androidx.compose.runtime.setValue
 import androidx.core.net.toUri
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.ai.ui.VoiceCallAudioSegment
 import me.rerere.ai.util.GenerationTimingTrace
 import me.rerere.rikkahub.data.voice.VoiceCallSpeechInput
+import me.rerere.rikkahub.data.voice.VOICE_PACE_MARKER_REGEX
+import me.rerere.rikkahub.data.voice.resolveVoicePlaybackSpeed
+import me.rerere.rikkahub.data.voice.withoutVoicePaceMarkers
+import me.rerere.rikkahub.data.voice.withoutVoiceCallRealtimeEmotionMarker
 import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.service.sanitizeVoiceCallTextForSpeech
 import me.rerere.rikkahub.ui.hooks.CustomTtsState
+import me.rerere.rikkahub.utils.ttsQuotedRanges
 import me.rerere.tts.model.PlaybackStatus
 
 /**
@@ -47,7 +55,7 @@ internal class VoiceCallSpeechPlaybackState(initialReplyPending: Boolean) {
 
     private var spokenMessageId by mutableStateOf<String?>(null)
     private var queuedTextLength by mutableStateOf(0)
-    private var queuedSpeechTextLength by mutableStateOf(0)
+    private var queuedSpeechText = ""
     private var queuedIncludesUnfinishedTail by mutableStateOf(false)
     private val queuedSpeechSegments = mutableStateListOf<VoiceCallSpeechSegment>()
     private val interruptedVisibleTextLengths = mutableStateMapOf<String, Int>()
@@ -58,6 +66,17 @@ internal class VoiceCallSpeechPlaybackState(initialReplyPending: Boolean) {
     fun trackAudioSave(completion: CompletableDeferred<Unit>) {
         pendingAudioSaves += completion
         completion.invokeOnCompletion { pendingAudioSaves.remove(completion) }
+    }
+
+    // stop() cancels the playback worker even if it is already writing a finished clip.
+    suspend fun saveReceivedAudio(save: suspend () -> Unit) {
+        val saved = CompletableDeferred<Unit>()
+        trackAudioSave(saved)
+        try {
+            withContext(NonCancellable) { save() }
+        } finally {
+            saved.complete(Unit)
+        }
     }
 
     suspend fun awaitAudioSaves() {
@@ -129,26 +148,27 @@ internal class VoiceCallSpeechPlaybackState(initialReplyPending: Boolean) {
         val effectiveSpeechText = speechText.ifBlank {
             displayText.takeIf { includeUnfinishedTail }.orEmpty()
         }
+        if (queuedTextLength == displayText.length &&
+            queuedSpeechText == effectiveSpeechText &&
+            queuedIncludesUnfinishedTail == includeUnfinishedTail &&
+            queuedSpeechSegments.isNotEmpty()
+        ) return
+
         val speechSegments = effectiveSpeechText
             .sanitizeVoiceCallTextForSpeech(
                 ttsOnlyReadQuoted = ttsOnlyReadQuoted,
                 allowUnquotedFallback = includeUnfinishedTail,
             )
-            .voiceCallDisplaySegments(includeUnfinishedTail)
-        if (queuedTextLength == displayText.length &&
-            queuedSpeechTextLength == effectiveSpeechText.length &&
-            queuedIncludesUnfinishedTail == includeUnfinishedTail &&
-            queuedSpeechSegments.isNotEmpty()
-        ) return
-
+            .voiceCallPlaybackSegments(effectiveSpeechText, includeUnfinishedTail, ttsOnlyReadQuoted)
         queuedTextLength = displayText.length
-        queuedSpeechTextLength = effectiveSpeechText.length
+        queuedSpeechText = effectiveSpeechText
         queuedIncludesUnfinishedTail = includeUnfinishedTail
         queuedSpeechSegments.clear()
         queuedSpeechSegments += displaySegments.mapIndexed { index, displaySegment ->
             VoiceCallSpeechSegment(
                 text = speechSegments.getOrNull(index)?.text.orEmpty(),
                 endLength = displaySegment.endLength,
+                playbackSpeed = speechSegments.getOrNull(index)?.playbackSpeed,
             )
         }
     }
@@ -179,7 +199,7 @@ internal class VoiceCallSpeechPlaybackState(initialReplyPending: Boolean) {
     private fun resetProgress(messageId: String?) {
         spokenMessageId = messageId
         queuedTextLength = 0
-        queuedSpeechTextLength = 0
+        queuedSpeechText = ""
         queuedIncludesUnfinishedTail = false
         visibleTextLength = 0
         queuedSpeechSegments.clear()
@@ -351,8 +371,14 @@ internal fun BindVoiceCallSpeechPlayback(
                     "segmentIndex=$segmentIndex mode=${if (useWholeReplyTts) "whole_reply" else "sentence"} " +
                     "chars=${ttsText.length} flush=$flushCalled",
             )
+            val wholeReply = if (useWholeReplyTts) {
+                ttsText.voiceCallPlaybackSegments(speechText, quotedOnly = ttsOnlyReadQuoted)
+            } else emptyList()
+            val dynamicSpeed = wholeReply.firstOrNull()?.playbackSpeed
+                ?: segment.playbackSpeed ?: segment.text.resolveVoicePlaybackSpeed()
             tts.speak(
                 text = ttsText,
+                playbackSpeed = dynamicSpeed,
                 flushCalled = flushCalled,
                 chunked = false,
                 emotion = null,
@@ -372,33 +398,35 @@ internal fun BindVoiceCallSpeechPlayback(
                             ", format=" + response.format +
                             ", sampleRate=" + response.sampleRate
                     )
-                    runCatching {
-                        val file = filesManager.saveManagedFromBytes(
-                            folder = FileFolders.UPLOAD,
-                            bytes = response.audioData,
-                            displayName = "voice-call-audio",
-                            mimeType = "audio/*",
-                        )
-                        val audioUri = filesManager.getFile(file).toUri().toString()
-                        state.appendAudioSegment(
-                            messageId = messageId,
-                            segment = VoiceCallAudioSegment(
-                                text = ttsText,
-                                audioUri = audioUri,
-                                format = response.format.name,
-                                sampleRate = response.sampleRate,
-                            ),
-                        )
-                        recordFlow(
-                            "音频文件保存成功 messageId=" + messageId +
-                                ", bytes=" + response.audioData.size +
-                                ", segmentCount=" + state.audioSegments(messageId).size
-                        )
-                    }.onFailure { error ->
-                        recordFlow(
-                            "音频文件保存失败 messageId=" + messageId +
-                                ", error=" + error::class.simpleName
-                        )
+                    state.saveReceivedAudio {
+                        runCatching {
+                            val file = filesManager.saveManagedFromBytes(
+                                folder = FileFolders.UPLOAD,
+                                bytes = response.audioData,
+                                displayName = "voice-call-audio",
+                                mimeType = "audio/*",
+                            )
+                            val audioUri = filesManager.getFile(file).toUri().toString()
+                            state.appendAudioSegment(
+                                messageId = messageId,
+                                segment = VoiceCallAudioSegment(
+                                    text = ttsText,
+                                    audioUri = audioUri,
+                                    format = response.format.name,
+                                    sampleRate = response.sampleRate,
+                                ),
+                            )
+                            recordFlow(
+                                "音频文件保存成功 messageId=" + messageId +
+                                    ", bytes=" + response.audioData.size +
+                                    ", segmentCount=" + state.audioSegments(messageId).size
+                            )
+                        }.onFailure { error ->
+                            recordFlow(
+                                "音频文件保存失败 messageId=" + messageId +
+                                    ", error=" + error::class.simpleName
+                            )
+                        }
                     }
                 }
             )
@@ -408,9 +436,10 @@ internal fun BindVoiceCallSpeechPlayback(
                     ", mode=" + (if (useWholeReplyTts) "whole_reply" else "sentence") +
                         ", flush=" + flushCalled +
                         ", chunked=false" +
-                        ", emotion=none"
+                    ", emotion=none speed=$dynamicSpeed"
             )
 
+            val sessionId = tts.playbackSessionId.value
             val startState = withTimeoutOrNull(20_000) {
                 tts.playbackState
                     .filter {
@@ -422,6 +451,26 @@ internal fun BindVoiceCallSpeechPlayback(
                     .first()
             }
 
+            // Bubble reveal delays are independent of audio position, especially while buffering.
+            val paceJob = if (startState?.status == PlaybackStatus.Playing &&
+                wholeReply.any { it.playbackSpeed != dynamicSpeed }
+            ) launch {
+                var currentSpeed = dynamicSpeed
+                while (state.replyPending && state.activeMessageId() == messageId &&
+                    tts.playbackSessionId.value == sessionId
+                ) {
+                    val playback = tts.playbackState.value
+                    if (playback.status == PlaybackStatus.Playing) {
+                        val speed = wholeReply.voiceCallSpeedAt(playback.positionMs, playback.durationMs)
+                        if (speed != currentSpeed) {
+                            tts.setSpeed(speed)
+                            currentSpeed = speed
+                            recordFlow("整段 TTS调速 session=$sessionId positionMs=${playback.positionMs} speed=$speed")
+                        }
+                    }
+                    delay(50)
+                }
+            } else null
             when (startState?.status) {
                 PlaybackStatus.Playing -> {
                     Log.i(
@@ -483,6 +532,7 @@ internal fun BindVoiceCallSpeechPlayback(
                 state.revealThrough(segment.endLength)
             }
 
+            paceJob?.cancel()
             if (useWholeReplyTts) {
                 state.revealThrough(displayText.length)
                 state.completeReply()
@@ -496,15 +546,89 @@ internal fun BindVoiceCallSpeechPlayback(
 internal data class VoiceCallSpeechSegment(
     val text: String,
     val endLength: Int,
+    val playbackSpeed: Float? = null,
 )
+
+private val trailingVoiceDirections = Regex("""[\[［【(（][^\[［【(（\]］】)）\r\n]{1,32}[\]］】)）]""")
+
+internal fun String.voiceCallPlaybackSegments(
+    original: String,
+    includeUnfinishedTail: Boolean = true,
+    quotedOnly: Boolean = false,
+): List<VoiceCallSpeechSegment> {
+    val spoken = voiceCallDisplaySegments(includeUnfinishedTail)
+    if (spoken.isEmpty()) return emptyList()
+    val quotes = if (quotedOnly) original.ttsQuotedRanges() else emptyList()
+    var cursor = 0
+    val markedText = if (quotes.isEmpty()) original else quotes.joinToString("\n") { range ->
+        // Use the actual opening quote. The same words may also occur in narration.
+        val before = original.substring(cursor, range.first - 1).trimEnd()
+        // Directions may stack, e.g. [pace:fast][sad]“...”. Exclude earlier narration.
+        var prefixStart = before.length
+        for (direction in trailingVoiceDirections.findAll(before).toList().asReversed()) {
+            if (before.substring(direction.range.last + 1, prefixStart).isNotBlank()) break
+            prefixStart = direction.range.first
+        }
+        val prefix = before.substring(prefixStart)
+        cursor = range.last + 2
+        prefix + original.substring(range)
+    }
+    val source = markedText.voiceCallDisplaySegments(keepPaceMarkers = true)
+    // Quoted-only narration and code removal can drop entire sentences before synthesis.
+    // Rebuild from the first spoken sentence so streaming updates never apply the limit twice.
+    var previousSpeed: Float? = null
+    var next = 0
+    return spoken.map { sentence ->
+        val index = if (source.size == spoken.size) next else {
+            (next until source.size).firstOrNull { i ->
+                source[i].text.withoutVoiceCallRealtimeEmotionMarker()
+                    .withoutVoicePaceMarkers().contains(sentence.text)
+            } ?: next
+        }
+        next = index + 1
+        val marked = source.getOrNull(index)?.text ?: sentence.text
+        val target = marked.resolveVoicePlaybackSpeed()
+        val speed = previousSpeed?.let { target.coerceIn(it - 0.10f, it + 0.10f) } ?: target
+        previousSpeed = speed
+        sentence.copy(playbackSpeed = speed)
+    }
+}
+
+internal fun List<VoiceCallSpeechSegment>.voiceCallSpeedAt(
+    positionMs: Long,
+    durationMs: Long = 0L,
+    alignedLength: Int? = null,
+): Float {
+    if (isEmpty()) return 1f
+    if (alignedLength != null) {
+        return (lastOrNull { it.endLength <= alignedLength } ?: first()).playbackSpeed ?: 1f
+    }
+    // Without timestamps, scale sentence weights to the known media duration when available.
+    val total = if (durationMs > 0) sumOf { estimateVoiceCallDurationSeconds(it.text) } else 0
+    var elapsed = 0L
+    for (sentence in this) {
+        elapsed += estimateVoiceCallDurationSeconds(sentence.text)
+        val endMs = if (total > 0) durationMs * elapsed / total else elapsed * 1_000
+        if (positionMs < endMs) return sentence.playbackSpeed ?: 1f
+    }
+    return last().playbackSpeed ?: 1f
+}
 
 internal fun String.voiceCallDisplaySegments(
     includeUnfinishedTail: Boolean = true,
+    keepPaceMarkers: Boolean = false,
 ): List<VoiceCallSpeechSegment> {
     val result = mutableListOf<VoiceCallSpeechSegment>()
     var start = 0
     var index = 0
     while (index < length) {
+        if (keepPaceMarkers && this[index] in "[［【(（") {
+            val pace = VOICE_PACE_MARKER_REGEX.matchAt(this, index)
+            if (pace != null) {
+                index = pace.range.last + 1
+                continue
+            }
+        }
         if (this[index].isVoiceCallSentenceBoundary()) {
             var endExclusive = index + 1
             while (endExclusive < length && this[endExclusive].isVoiceCallSentenceBoundary()) {

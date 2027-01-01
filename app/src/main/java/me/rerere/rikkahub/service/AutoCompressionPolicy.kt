@@ -8,6 +8,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.compressionUsageContextVersion
+import me.rerere.rikkahub.data.mcp.mcpTaskReplySource
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AutoCompressConfig
 import me.rerere.rikkahub.data.model.Conversation
@@ -26,6 +27,8 @@ internal data class CompressionContextBudget(
     val hasManualContextLength: Boolean,
     val showUnknownHintBadge: Boolean,
     val showManualContextField: Boolean,
+    val usesChatModel: Boolean = true,
+    val chatWindow: Int? = null,
 )
 
 internal fun resolveCompressionModel(settings: Settings, chatModel: Model? = settings.getCurrentChatModel()): Model? {
@@ -40,7 +43,9 @@ internal fun resolveCompressionModel(settings: Settings, chatModel: Model? = set
     )
 }
 
-internal fun resolveCompressionContextBudget(settings: Settings, chatModel: Model?): CompressionContextBudget {
+internal fun resolveCompressionContextBudget(
+    settings: Settings, chatModel: Model?, config: AutoCompressConfig? = null,
+): CompressionContextBudget {
     val model = resolveCompressionModel(settings, chatModel)
     val api = settings.compressOpenAIConfig
     val usesIndependentApi = api.enabled && api.modelId.isNotBlank()
@@ -49,20 +54,38 @@ internal fun resolveCompressionContextBudget(settings: Settings, chatModel: Mode
     } else {
         model?.let { "model:${it.id}" } ?: "chat:unavailable"
     }
-    val savedWindow = model?.contextLength?.takeIf { it > 0 }
-    val hasManual = savedWindow != null && !model.contextLengthFromApi
-    val autoResolved = savedWindow != null && model.contextLengthFromApi
+    val usesChatModel = !usesIndependentApi && model?.id == chatModel?.id
+    val repaired = config?.repairedChatWindow?.takeIf { chatModel != null && config.repairedChatModelId == chatModel.id }
+    val override = if (usesChatModel && repaired != null) repaired else config?.contextTokens?.takeIf { it > 0 }
+    val savedWindow = override ?: model?.contextLength?.takeIf { it > 0 }
+    val hasManual = override != null || (savedWindow != null && model?.contextLengthFromApi != true)
+    val autoResolved = override == null && savedWindow != null && model?.contextLengthFromApi == true
     val window = savedWindow ?: DEFAULT_FALLBACK_MODEL_CONTEXT_TOKENS
     val canIdentifyModel = !settings.init && model != null
     return CompressionContextBudget(
         targetKey = targetKey,
+        usesChatModel = usesChatModel,
+        chatWindow = (if (usesChatModel) override else repaired) ?: chatModelContextWindowTokens(chatModel),
         modelContextTokens = window,
         autoCompressTriggerTokens = modelContextSafetyTriggerTokens(window),
         isAutoResolved = autoResolved,
         hasManualContextLength = hasManual,
-        showUnknownHintBadge = canIdentifyModel && !autoResolved && !hasManual && model.contextLengthFallbackConfirmed != true,
+        showUnknownHintBadge = canIdentifyModel && !autoResolved && !hasManual && model?.contextLengthFallbackConfirmed != true,
         showManualContextField = canIdentifyModel && !autoResolved,
     )
+}
+
+// An overflow refers to the chat model, which may have a smaller window than the summarizer.
+internal fun AutoCompressConfig.withSavedWindow(
+    previous: AutoCompressConfig?, budget: CompressionContextBudget, chatModel: Model?, repairing: Boolean,
+): AutoCompressConfig = when {
+    repairing && !budget.usesChatModel && chatModel != null -> copy(
+        contextTokens = previous?.contextTokens,
+        repairedChatWindow = contextTokens,
+        repairedChatModelId = chatModel.id,
+    )
+    budget.usesChatModel -> copy(repairedChatWindow = null, repairedChatModelId = null)
+    else -> this
 }
 
 private fun modelContextSafetyTriggerTokens(window: Int): Int {
@@ -109,13 +132,11 @@ internal fun autoCompressionPlan(
     fixedOverheadTokens: Long = 0L,
 ): AutoCompressionPlan? {
     if (config?.autoCompressionEnabled == false) return null
-    val needsRecovery = conversation.compressedSummary.isNullOrBlank() &&
-        conversation.activeCompressedMessageNodeIds.isNotEmpty()
     val keep = config?.keepRecentMessages?.takeIf { it > 0 } ?: DEFAULT_AUTO_COMPRESS_KEEP_RECENT
     val threshold = effectiveAutoCompressionTriggerTokens(budget, chatModelSafetyTriggerTokens, config)
-    val triggered = conversation.visibleMessageNodes.size > keep &&
+    val triggered = conversation.visibleMessageNodes.count { it.currentMessage.mcpTaskReplySource() == null } > keep &&
         currentCompressionContextTokens(conversation, fixedOverheadTokens) >= threshold
-    if (!triggered && !needsRecovery) return null
+    if (!triggered) return null
     return AutoCompressionPlan(keep, compressVisibleNodes = triggered)
 }
 
@@ -186,8 +207,10 @@ internal fun currentCompressionContextTokens(
     conversation: Conversation,
     fixedOverheadTokens: Long = 0L,
 ): Long {
-    val messages = conversation.visibleMessageNodes.map { it.currentMessage }
-    val contextVersion = compressionUsageContextVersion(conversation.compressedSummary, conversation.activeCompressedMessageNodeIds)
+    val messages = conversation.visibleMessageNodes.mapNotNull {
+        it.currentMessage.takeIf { message -> message.mcpTaskReplySource() == null }
+    }
+    val contextVersion = compressionUsageContextVersion(conversation.compressedSummary, conversation.compressionContextNodeIds)
     val lastUsageIndex = messages.indexOfLast { message ->
         val usage = message.usage
         message.role == MessageRole.ASSISTANT && usage?.promptTokensReported == true &&
@@ -220,11 +243,12 @@ internal fun midTurnCompressionPlan(
     fixedOverheadTokens: Long = 0L,
 ): AutoCompressionPlan? {
     if (config?.autoCompressionEnabled == false) return null
-    val visibleCount = conversation.visibleMessageNodes.size
+    val visible = conversation.visibleMessageNodes.filter { it.currentMessage.mcpTaskReplySource() == null }
+    val visibleCount = visible.size
     if (visibleCount <= 2) return null
     val keep = (config?.keepRecentMessages?.takeIf { it > 0 } ?: DEFAULT_AUTO_COMPRESS_KEEP_RECENT).coerceAtLeast(2)
-    val contextVersion = compressionUsageContextVersion(conversation.compressedSummary, conversation.activeCompressedMessageNodeIds)
-    val latest = conversation.visibleMessageNodes.lastOrNull()?.currentMessage
+    val contextVersion = compressionUsageContextVersion(conversation.compressedSummary, conversation.compressionContextNodeIds)
+    val latest = visible.lastOrNull()?.currentMessage
     val latestUsage = latest?.usage
     // A matching usage snapshot precedes this step's in-place tool outputs. Fallback estimation
     // already reads the completed parts, so adding them a second time would overestimate.

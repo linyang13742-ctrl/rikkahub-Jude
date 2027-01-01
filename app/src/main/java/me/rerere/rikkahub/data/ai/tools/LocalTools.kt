@@ -93,7 +93,17 @@ sealed class LocalToolOption {
     @Serializable
     @SerialName("voice_call")
     data object VoiceCall : LocalToolOption()
+
+    @Serializable
+    @SerialName("interactive_widget")
+    data object InteractiveWidget : LocalToolOption()
 }
+
+// Personal only has the two-argument stub. Public resolves the member before this extension.
+@Suppress("EXTENSION_SHADOWED_BY_MEMBER", "UNUSED_PARAMETER")
+private fun LocalBuildIntegration.additionalTools(
+    context: Context, assistantId: Uuid?, conversationId: Uuid?,
+): List<Tool> = additionalTools(context, assistantId)
 
 class LocalTools(
     private val context: Context,
@@ -914,6 +924,7 @@ class LocalTools(
         anonymousQuestionScopeId: Uuid? = null,
         includeBuildTools: Boolean = false,
         buildToolAssistantId: Uuid? = null,
+        buildToolConversationId: Uuid? = null,
         ttsVoiceDirectorGuidance: String? = null,
         allowMomentImageGeneration: Boolean = false,
         generateMomentImage: (suspend (String, Set<ImageReferenceSubject>) -> MomentImageArtifact)? = null,
@@ -980,7 +991,7 @@ class LocalTools(
             tools.add(deleteAnonymousQuestionTool(anonymousQuestionScopeId))
         }
         if (includeBuildTools) {
-            tools.addAll(LocalBuildIntegration.additionalTools(context, buildToolAssistantId))
+            tools.addAll(LocalBuildIntegration.additionalTools(context, buildToolAssistantId, buildToolConversationId))
         }
         return tools
     }
@@ -1006,6 +1017,8 @@ internal fun ttsTool(voiceDirectorGuidance: String?): Tool {
                 For a voice reply, call this tool once with the complete reply in ordered segments: type=voice for the exact words actually spoken into the recording, type=text for visible narration or other content that is not spoken. Keep actions, inner thoughts, and scene descriptions in text; never put them in voice. Never output plain text repeating or duplicating the words passed to this call, neither before nor after calling it. Use multiple ordered type=voice segments when natural pauses, separate conversational beats, or shifts in tone or emotion call for separate voice messages. Interleave type=text segments when appropriate. Do not wrap text in HTML (such as <div> or <pre>) or add display/style markup. Do not call this tool just because audio was mentioned. Only invoke it when you are actually choosing to send spoken audio. If you answer normally in text, do not claim that you called, sent, or delivered a voice reply. The tool result confirms only that segments were accepted for client-side synthesis, not that audio generation or delivery succeeded.
             """.trimIndent().replace("\n", " ")
         )
+        append(" For foreign-language voice segments, put a natural Chinese translation in translation, never in the spoken text. Omit translation for Chinese speech.")
+        append(" Only for type=voice, use the optional pace field to control playback per segment. Never put playback speed markers in text or narration.")
         if (!voiceDirectorGuidance.isNullOrBlank()) {
             append("\n\nFor type=voice segments only, follow these voice directions:\n")
             append(voiceDirectorGuidance)
@@ -1031,6 +1044,24 @@ internal fun ttsTool(voiceDirectorGuidance: String?): Tool {
                                 put("text", buildJsonObject {
                                     put("type", "string")
                                     put("description", "Plain text with no HTML/style wrapper. For type=voice, use only the exact first-person words spoken by the character. For type=text, use visible narration or other non-spoken content.")
+                                })
+                                put("translation", buildJsonObject {
+                                    put("type", "string")
+                                    put("description", "Natural Chinese translation for a foreign-language voice segment, without tags.")
+                                })
+                                put("pace", buildJsonObject {
+                                    put("description", "Optional for type=voice only. Use slow, normal, fast, or a playback multiplier from 0.75 to 1.35. Omit for automatic pacing.")
+                                    put("anyOf", buildJsonArray {
+                                        add(buildJsonObject {
+                                            put("type", "string")
+                                            put("enum", buildJsonArray { add("slow"); add("normal"); add("fast") })
+                                        })
+                                        add(buildJsonObject {
+                                            put("type", "number")
+                                            put("minimum", 0.75)
+                                            put("maximum", 1.35)
+                                        })
+                                    })
                                 })
                             })
                             put("required", buildJsonArray { add("type"); add("text") })

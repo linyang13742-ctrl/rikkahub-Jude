@@ -10,6 +10,8 @@ import me.rerere.ai.ui.ChatVoiceReplySegmentType
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.tts.model.AudioFormat
+import me.rerere.tts.model.CachedAudioSource
 
 const val CHAT_VOICE_REPLY_TOOL_NAME = "text_to_speech"
 
@@ -18,18 +20,47 @@ const val CHAT_VOICE_REPLY_TOOL_RESULT_PROMPT =
 
 data class ParsedChatVoiceReply(
     val segments: List<ChatVoiceReplySegment>,
+    val transcriptStripped: Boolean = false,
 ) {
     val plainText: String = segments.joinToString("\n\n") { it.displayText() }
 }
 
 private fun ChatVoiceReplySegment.displayText(): String =
-    if (type == ChatVoiceReplySegmentType.VOICE) text.withoutFlexibleVoiceCallAudioTags().trim() else text
+    if (type == ChatVoiceReplySegmentType.VOICE) {
+        text.withoutVoicePaceMarkers().withoutFlexibleVoiceCallAudioTags().trim()
+    } else {
+        text.withoutLeakedVoicePace()
+    }
 
-internal fun parseChatVoiceReplyArguments(arguments: JsonElement): ParsedChatVoiceReply? {
+internal fun ChatVoiceReplySegment.cachedVoiceSources(): List<CachedAudioSource> {
+    if (type != ChatVoiceReplySegmentType.VOICE || audioSegments.isEmpty()) return emptyList()
+    val speed = text.resolveVoicePlaybackSpeed(pace = pace)
+    return audioSegments.map { audio ->
+        CachedAudioSource(
+            audioUri = audio.audioUri,
+            format = AudioFormat.valueOf(audio.format),
+            sampleRate = audio.sampleRate,
+            playbackSpeed = speed,
+        )
+    }
+}
+
+internal fun parseChatVoiceReplyArguments(
+    arguments: JsonElement,
+    onTranscript: ((String) -> Unit)? = null,
+): ParsedChatVoiceReply? {
     val items = ((arguments as? JsonObject)?.get("segments") as? JsonArray) ?: return null
     if (items.isEmpty()) return null
-    val segments = items.map { item ->
-        val values = item as? JsonObject ?: return null
+    val texts = items.map { item ->
+        val value = (item as? JsonObject)?.get("text") as? JsonPrimitive ?: return null
+        if (!value.isString || value.content.isBlank()) return null
+        value.content
+    }
+    // A model may divide one transcript across narration and speech. Offsets refer to the original parts.
+    val scan = findVoiceTranscriptRemovalRanges(texts.joinToString(""))
+    var offset = 0
+    val segments = items.mapIndexedNotNull { index, item ->
+        val values = item as JsonObject
         val typeValue = values["type"] as? JsonPrimitive ?: return null
         if (!typeValue.isString) return null
         val type = when (typeValue.contentOrNull) {
@@ -37,14 +68,26 @@ internal fun parseChatVoiceReplyArguments(arguments: JsonElement): ParsedChatVoi
             "voice" -> ChatVoiceReplySegmentType.VOICE
             else -> return null
         }
-        val textValue = values["text"] as? JsonPrimitive ?: return null
-        if (!textValue.isString) return null
-        val text = textValue.contentOrNull?.trim().orEmpty()
-        if (text.isBlank()) return null
-        ChatVoiceReplySegment(type, text)
+        val text = scan.visiblePart(texts[index], offset).trim()
+        offset += texts[index].length
+        if (text.isBlank()) return@mapIndexedNotNull null
+        if (type == ChatVoiceReplySegmentType.TEXT) {
+            val visible = text.withoutLeakedVoicePace()
+            if (visible.isBlank()) return@mapIndexedNotNull null
+            return@mapIndexedNotNull ChatVoiceReplySegment(type, visible)
+        }
+        // Synthesis rewrites the transcript, so capture legacy inline controls before stripping them.
+        val pace = (values["pace"] as? JsonPrimitive)?.contentOrNull?.toVoicePaceOrNull()
+            ?: VOICE_PACE_MARKER_REGEX.find(text)?.groupValues?.get(1)?.toVoicePaceOrNull()
+        val spoken = text.withoutVoicePaceMarkers()
+        if (spoken.isBlank()) return null
+        val translation = (values["translation"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?.let(::stripVoiceTranscriptTagForDisplay)?.trim()?.takeIf { it.isNotEmpty() }
+        ChatVoiceReplySegment(type, spoken, translation = translation, pace = pace, hasInlineTranslation = translation != null)
     }
+    scan.transcript?.let { onTranscript?.invoke(it) }
     return segments.takeIf { list -> list.any { it.type == ChatVoiceReplySegmentType.VOICE } }
-        ?.let(::ParsedChatVoiceReply)
+        ?.let { ParsedChatVoiceReply(it, transcriptStripped = scan.ranges.isNotEmpty()) }
 }
 
 fun UIMessage.chatVoiceReply(): UIMessageAnnotation.ChatVoiceReply? =
@@ -55,13 +98,16 @@ internal fun UIMessage.chatVoiceReplyVoiceSegments(): List<Pair<Int, ChatVoiceRe
         index.takeIf { segment.type == ChatVoiceReplySegmentType.VOICE }?.let { it to segment }
     }
 
-fun UIMessage.chatVoiceReplyDraft(): ParsedChatVoiceReply? =
-    if (chatVoiceReply() != null) null else parts
-        .filterIsInstance<UIMessagePart.Tool>()
+fun UIMessage.chatVoiceReplyDraft(): ParsedChatVoiceReply? = chatVoiceReplyDraft(null)
+
+internal fun UIMessage.chatVoiceReplyDraft(onTranscript: ((String) -> Unit)?): ParsedChatVoiceReply? {
+    if (chatVoiceReply() != null) return null
+    val replies = parts.filterIsInstance<UIMessagePart.Tool>()
         .filter { it.toolName == CHAT_VOICE_REPLY_TOOL_NAME }
-        .flatMap { parseChatVoiceReplyArguments(it.inputAsJson())?.segments.orEmpty() }
-        .takeIf { it.isNotEmpty() }
-        ?.let(::ParsedChatVoiceReply)
+        .mapNotNull { parseChatVoiceReplyArguments(it.inputAsJson(), onTranscript) }
+    if (replies.isEmpty()) return null
+    return ParsedChatVoiceReply(replies.flatMap { it.segments }, replies.any { it.transcriptStripped })
+}
 
 fun UIMessage.hasChatVoiceReplyTool(): Boolean = parts.any { part ->
     part is UIMessagePart.Tool && part.toolName == CHAT_VOICE_REPLY_TOOL_NAME
@@ -103,7 +149,7 @@ private fun ParsedChatVoiceReply.withExistingText(message: UIMessage): ParsedCha
     if (message.chatVoiceReply() != null) return this
     val existingText = message.parts
         .filterIsInstance<UIMessagePart.Text>()
-        .map { it.text }
+        .map { it.text.withoutLeakedVoicePace() }
         .filter { it.isNotBlank() }
         .joinToString("\n\n")
     if (existingText.isBlank()) return this

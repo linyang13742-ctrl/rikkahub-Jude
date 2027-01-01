@@ -8,7 +8,20 @@ import kotlinx.coroutines.withContext
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
 import kotlinx.datetime.toLocalDateTime
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.first
+import me.rerere.common.android.DiagnosticEventKind
+import me.rerere.common.android.DiagnosticField
+import me.rerere.common.android.DiagnosticLogStore
+import me.rerere.common.android.DiagnosticValue.BooleanValue
+import me.rerere.common.android.DiagnosticValue.EnumValue
+import me.rerere.common.android.DiagnosticValue.NumberValue
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.flow.catch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -18,11 +31,12 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
-import me.rerere.ai.core.Tool
+import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.common.android.Logging
+import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.ai.GenerationChunk
 import me.rerere.rikkahub.data.ai.GenerationHandler
 import me.rerere.rikkahub.data.ai.tools.LocalToolOption
@@ -44,20 +58,67 @@ import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.getSelectedTTSProvider
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.MemoryScope
+import me.rerere.rikkahub.data.model.Sticker
+import me.rerere.rikkahub.data.model.canSuggestStickers
 import me.rerere.rikkahub.data.model.messagesForGeneration
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.MemoryRepository
+import me.rerere.rikkahub.data.repository.lastMessageForDelivery
 import me.rerere.rikkahub.data.voice.ChatVoiceReplyMaterializer
 import me.rerere.rikkahub.data.voice.chatVoiceReply
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.service.VoiceCallInviteDeadlines
 import me.rerere.rikkahub.service.HEARTBEAT_VOICE_CALL_METADATA
 import me.rerere.rikkahub.service.HeartbeatVoiceCallCaller
+import me.rerere.rikkahub.service.bindStickerMessages
+import me.rerere.rikkahub.service.semanticStickerMatches
 import me.rerere.rikkahub.data.ai.transformers.HeartbeatVoiceCallContextTransformer
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
+import java.io.IOException
 import kotlin.time.TimeMark
 import kotlin.uuid.Uuid
+
+internal fun Flow<GenerationChunk>.retryHeartbeatDisconnect(
+    live: Boolean,
+    deadline: TimeMark,
+    network: HeartbeatNetworkReadiness? = null,
+    wait: suspend (Long) -> Unit = { delay(it) },
+): Flow<GenerationChunk> = flow {
+    val minimumRequestTime = 5.seconds
+    var emitted = false
+    var retries = 0L
+    var networkWaitMs = 0L
+    var completed = false
+    try {
+        if (live) networkWaitMs = network?.awaitNetwork(deadline) ?: 0L
+        currentCoroutineContext().ensureActive()
+        // Any chunk can represent a tool call. Recollecting after it could repeat side effects.
+        emitAll(this@retryHeartbeatDisconnect.onEach { emitted = true }.retryWhen { error, attempt ->
+            if (!live || emitted || attempt >= 2 || !HeartbeatFailureClassifier.isRetryableDisconnect(error)) {
+                return@retryWhen false
+            }
+            val backoff = if (attempt == 0L) 3.seconds else 6.seconds
+            if (-deadline.elapsedNow() < backoff + minimumRequestTime) return@retryWhen false
+            wait(backoff.inWholeMilliseconds)
+            currentCoroutineContext().ensureActive()
+            if (-deadline.elapsedNow() < minimumRequestTime) return@retryWhen false
+            networkWaitMs += network?.awaitNetwork(deadline) ?: 0L
+            currentCoroutineContext().ensureActive()
+            if (-deadline.elapsedNow() < minimumRequestTime) return@retryWhen false
+            retries++
+            true
+        })
+        completed = true
+    } finally {
+        DiagnosticLogStore.record(DiagnosticEventKind.HEARTBEAT, mapOf(
+            DiagnosticField.HANDSHAKE_RETRY_ATTEMPTED to BooleanValue(retries > 0),
+            DiagnosticField.HANDSHAKE_RETRY_SUCCEEDED to BooleanValue(retries > 0 && completed),
+            DiagnosticField.RETRY_ATTEMPT to NumberValue(retries),
+            DiagnosticField.NETWORK_WAIT_MS to NumberValue(networkWaitMs),
+        ))
+    }
+}
 
 internal fun heartbeatRequestMessages(
     messages: List<UIMessage>,
@@ -66,6 +127,66 @@ internal fun heartbeatRequestMessages(
     .dropWhile { it.role != MessageRole.USER }
     .dropLastWhile { it.role == MessageRole.USER } + prompt
 
+private fun UIMessage.hasCompletedTools(): Boolean =
+    parts.none { it is UIMessagePart.Tool && !it.isExecuted }
+
+internal fun Conversation.heartbeatGenerationMessages(): List<UIMessage> =
+    messagesForGeneration().filter(UIMessage::hasCompletedTools)
+
+// Delivery must still notice a pending user reply even if that turn was archived.
+internal suspend fun Conversation.lastHeartbeatMessageForDelivery(
+    findLast: suspend ((UIMessage) -> Boolean) -> UIMessage?,
+): UIMessage? {
+    val last = lastMessageForDelivery()
+    if (last == null || last.hasCompletedTools()) return last
+    val loaded = currentMessages
+    if (!hasUnloadedCompressedNodes) return loaded.lastOrNull(UIMessage::hasCompletedTools) ?: last
+    val completeSuffix = unloadedGapsBefore.isEmpty() && loaded.lastOrNull()?.id == last.id
+    if (completeSuffix) loaded.lastOrNull(UIMessage::hasCompletedTools)?.let { return it }
+    return findLast(UIMessage::hasCompletedTools) ?: last
+}
+
+internal suspend fun UIMessage.bindHeartbeatStickers(
+    assistant: Assistant,
+    library: List<Sticker>,
+    lookup: suspend (Set<String>) -> Map<String, Set<String>>,
+): UIMessage {
+    if (!assistant.canSuggestStickers(library) ||
+        parts.none { it is UIMessagePart.Text && it.text.contains("[表情") }
+    ) return this
+    return bindStickerMessages(listOf(this), library, previous = null, lookup = lookup)[this] ?: this
+}
+
+internal suspend fun UIMessage.recordHeartbeatStickerUsage(
+    update: suspend ((List<Sticker>) -> List<Sticker>) -> Unit,
+) {
+    val ids = annotations.filterIsInstance<UIMessageAnnotation.Sticker>().mapTo(hashSetOf()) { it.stickerId }
+    if (ids.isEmpty()) return
+    val now = System.currentTimeMillis()
+    try {
+        update { latest ->
+            latest.map { if (it.id in ids) it.copy(lastUsedAt = maxOf(it.lastUsedAt, now)) else it }
+        }
+    } catch (_: IOException) {
+        // 消息已保存，轮换时间写入失败也要继续发送通知。
+    }
+}
+
+internal fun HeartbeatReplyContent.modelPassed(): Boolean = explicitPass || text.isBlank()
+
+internal data class HeartbeatTarget(val conversationId: Uuid?, val fellBack: Boolean)
+
+internal suspend fun resolveScheduleTarget(
+    plan: HeartbeatSchedulePlan,
+    assistantId: Uuid,
+    ownerOf: suspend (Uuid) -> Uuid?,
+    latest: suspend () -> Uuid?,
+): HeartbeatTarget {
+    val bound = plan.boundConversationId()
+    if (bound != null && ownerOf(bound) == assistantId) return HeartbeatTarget(bound, false)
+    return HeartbeatTarget(latest(), plan.targetScope == HeartbeatSchedulePlanner.SCOPE_CURRENT_CHAT)
+}
+
 class HeartbeatGenerationWorkflow(
     private val context: Context,
 ) : KoinComponent {
@@ -73,6 +194,8 @@ class HeartbeatGenerationWorkflow(
     private val conversationRepository: ConversationRepository by inject()
     private val memoryRepository: MemoryRepository by inject()
     private val generationHandler: GenerationHandler by inject()
+    private val providerManager: ProviderManager by inject()
+    private val appScope: AppScope by inject()
     private val voiceReplyMaterializer: ChatVoiceReplyMaterializer by inject()
     private val templateTransformer: TemplateTransformer by inject()
     private val chatToolFactory: ChatToolFactory by inject()
@@ -113,80 +236,97 @@ class HeartbeatGenerationWorkflow(
             startedAtMillis = runStartedAtMillis,
             initialLastUserMessageAt = deliveryGuard.userActivityWatermark(assistant.id.toString()),
         )
-        val storedConversation = conversationRepository
-            .getRecentConversations(assistant.id, limit = 1)
-            .firstOrNull()
-            ?.let { conversationRepository.getConversationById(it.id) }
-        val conversationId = storedConversation?.id ?: Uuid.random()
-        val completedConversationMessages = storedConversation
-            ?.currentMessages
-            .orEmpty()
-            .filterCompletedToolMessages()
-
-        deliveryGuard.beforeGeneration(
-            conversationId = conversationId,
-            expectedAssistantId = assistant.id.toString(),
-            lastMessage = completedConversationMessages.lastOrNull() ?: storedConversation?.currentMessages?.lastOrNull(),
-            repairAssistantActivity = isLiveRun,
-        )?.let { block ->
-            experiences.recordExperience(mode, conversationId, block.name)
-            return block.toGenerationResult()
-        }
-        if (autonomousPlan != null &&
-            !scheduleStore.consumeDue(config.assistantId, runStartedAtMillis, autonomousPlan)
-        ) return HeartbeatDeliveryBlock.TARGET_CHANGED.toGenerationResult()
-
-        val generationConversationMessages = storedConversation
-            ?.messagesForGeneration()
-            .orEmpty()
-            .filterCompletedToolMessages()
-        val goodNightActive = readGoodNightMode(config.assistantId)
-
-        if (isLiveRun) updateLastUserMessageAt(completedConversationMessages, config.assistantId)
-        val desireState = currentDesireState(
-            runStartedAtMillis,
-            persist = isLiveRun,
-            assistantId = config.assistantId,
-        )
-
-        val sentinelScreenBlock = if (isLiveRun && config.sentinel.enabled && autonomousPlan == null) {
-            // A wake that started blocked must not restart the short cycle after a mid-wake unlock.
-            wakeScreenBlock ?: SentinelCaptureService.unavailableReason(context)
+        val recentId = if (autonomousPlan != null) {
+            val target = resolveScheduleTarget(autonomousPlan, assistant.id, conversationRepository::conversationOwner) {
+                // A pinned chat can be older than the last active chat.
+                conversationRepository.latestUpdatedConversationId(setOf(assistant.id))
+            }
+            DiagnosticLogStore.record(DiagnosticEventKind.HEARTBEAT, mapOf(
+                DiagnosticField.TARGET_SCOPE to EnumValue(
+                    if (autonomousPlan.targetScope == HeartbeatSchedulePlanner.SCOPE_CURRENT_CHAT)
+                        HeartbeatSchedulePlanner.SCOPE_CURRENT_CHAT else HeartbeatSchedulePlanner.SCOPE_LATEST_CHAT
+                ),
+                DiagnosticField.TARGET_FALLBACK to BooleanValue(target.fellBack),
+            ))
+            target.conversationId
         } else {
-            null
+            conversationRepository.getMostRecentConversationId(assistant.id)
         }
-        val effectiveConfig = if (!isLiveRun && testDraft != null) {
-            config.copy(heartbeatPrompt = testDraft.heartbeatPrompt, maxToolSteps = testDraft.maxToolSteps).normalized()
-        } else if (config.sentinel.enabled && sentinelScreenBlock == null) {
-            SentinelReadiness.enforceBeforeWake(
-                context = context,
-                settings = settings,
-                assistant = assistant,
-                config = config,
-                mutateStore = isLiveRun,
-            ).config
-        } else {
-            config
+        val conversationId = recentId ?: Uuid.random()
+        if (!BackgroundGenerationGate.tryEnter(conversationId)) {
+            return HeartbeatDeliveryBlock.CONVERSATION_BUSY.toGenerationResult()
         }
-        val sentinelRun = if (isLiveRun) SentinelRun(
-            context, effectiveConfig, assistant, settingsStore, runStartedAtMillis, autonomousPlan != null, manualTrigger,
-            originalConfig = config,
-            wakeScreenBlock = sentinelScreenBlock,
-            shortCycleLimitReached = shortCycleLimitReached,
-        ) else null
+        var activeSentinel: SentinelRun? = null
         var modelCompleted = false
         try {
+            // Polling may have just released this conversation after appending its reply.
+            val storedConversation = recentId?.let { id ->
+                conversationRepository.getInferenceConversation(id)?.takeIf { it.assistantId == assistant.id }
+                    ?: return HeartbeatDeliveryBlock.TARGET_CHANGED.toGenerationResult()
+            }
+            val lastForDelivery = storedConversation?.lastHeartbeatMessageForDelivery { predicate ->
+                conversationRepository.getLastConversationMessage(conversationId, predicate)
+            }
+
+            deliveryGuard.beforeGeneration(
+                conversationId = conversationId,
+                expectedAssistantId = assistant.id.toString(),
+                lastMessage = lastForDelivery,
+                repairAssistantActivity = isLiveRun,
+            )?.let { block ->
+                experiences.recordExperience(mode, conversationId, block.name)
+                return block.toGenerationResult()
+            }
+            if (autonomousPlan != null &&
+                !scheduleStore.consumeDue(config.assistantId, runStartedAtMillis, autonomousPlan)
+            ) return HeartbeatDeliveryBlock.TARGET_CHANGED.toGenerationResult()
+
+            val generationConversationMessages = storedConversation?.heartbeatGenerationMessages().orEmpty()
+            val goodNightActive = readGoodNightMode(config.assistantId)
+
+            if (isLiveRun) updateLastUserMessageAt(
+                generationConversationMessages.lastOrNull { it.role == MessageRole.USER }, config.assistantId,
+            )
+            val sentinelScreenBlock = if (isLiveRun && config.sentinel.enabled && autonomousPlan == null) {
+                // A wake that started blocked must not restart the short cycle after a mid-wake unlock.
+                wakeScreenBlock ?: SentinelCaptureService.unavailableReason(context)
+            } else {
+                null
+            }
+            val effectiveConfig = if (!isLiveRun && testDraft != null) {
+                config.copy(heartbeatPrompt = testDraft.heartbeatPrompt, maxToolSteps = testDraft.maxToolSteps).normalized()
+            } else if (config.sentinel.enabled && sentinelScreenBlock == null) {
+                SentinelReadiness.enforceBeforeWake(
+                    context = context,
+                    settings = settings,
+                    assistant = assistant,
+                    config = config,
+                    mutateStore = isLiveRun,
+                ).config
+            } else {
+                config
+            }
+            val sentinelRun = if (isLiveRun) SentinelRun(
+                context, effectiveConfig, assistant, settingsStore, runStartedAtMillis, autonomousPlan != null, manualTrigger,
+                originalConfig = config,
+                wakeScreenBlock = sentinelScreenBlock,
+                shortCycleLimitReached = shortCycleLimitReached,
+            ) else null
+            activeSentinel = sentinelRun
             val sentinelTool = sentinelRun?.tool()
             val toolConversation = storedConversation ?: Conversation(
                 id = conversationId, assistantId = assistant.id, messageNodes = emptyList(),
             )
             val allAvailableTools = chatToolFactory.createConversationTools(
                 settings = settings, assistant = assistant, model = model, conversation = toolConversation,
+                backgroundMcp = true,
+                readChatMessages = { generationConversationMessages },
             ) +
                 listOfNotNull(sentinelTool)
             val invitation = VoiceCallInviteDeadlines.latest(context, conversationId.toString())
             val prompt = UIMessage.user(
-                HeartbeatPromptContext.build(effectiveConfig.heartbeatPrompt, completedConversationMessages) +
+                HeartbeatPromptContext.build(effectiveConfig.heartbeatPrompt, generationConversationMessages) +
+                    autonomousPlan?.let { "\nScheduled reminder title: " + JsonPrimitive(it.label) }.orEmpty() +
                     sentinelRun?.promptContext().orEmpty() + invitation?.let {
                         "\nMost recent voice invitation: initiated_at_ms=${it.initiatedAtMillis}; status=${it.effectiveStatus(runStartedAtMillis)}. Pending does not mean answered."
                     }.orEmpty(),
@@ -195,18 +335,20 @@ class HeartbeatGenerationWorkflow(
             val history = requestMessages.subList(0, requestMessages.lastIndex)
             Logging.log(
                 tag = "Heartbeat",
-                message = "context=all:${completedConversationMessages.size} generation:${generationConversationMessages.size} " +
-                    "history:${history.size} compressed:${storedConversation?.activeCompressedMessageNodeIds?.size ?: 0} " +
+                message = "context=loaded:${storedConversation?.messageNodes?.size ?: 0} generation:${generationConversationMessages.size} " +
+                    "history:${history.size} compressed:${storedConversation?.compressionContextNodeIds?.size ?: 0} " +
                     "summary:${!storedConversation?.compressedSummary.isNullOrBlank()} " +
                     "firstRole=${history.firstOrNull()?.role} lastRole=${history.lastOrNull()?.role}",
             )
-            val filteredTools = HeartbeatToolPolicy(effectiveConfig).filter(allAvailableTools, mode)
-            val allowedTools = sentinelRun?.guard(filteredTools) {
-                val block = deliveryGuard.beforeDelivery(conversationId, activityAtStart, assistant.id.toString())
-                if (block != null || goodNightActive != readGoodNightMode(config.assistantId)) {
-                    throw kotlinx.coroutines.CancellationException("Heartbeat no longer current")
+            val runtimeOptions = HeartbeatToolPolicy(effectiveConfig).options(mode) {
+                if (sentinelRun != null) {
+                    val block = deliveryGuard.beforeDelivery(conversationId, activityAtStart, assistant.id.toString())
+                    if (block != null || goodNightActive != readGoodNightMode(config.assistantId)) {
+                        throw kotlinx.coroutines.CancellationException("Heartbeat no longer current")
+                    }
+                    sentinelRun.checkCurrent()
                 }
-            } ?: filteredTools
+            }
             val assistantMemoryScope = MemoryScope.assistant(assistant.id)
             val memories = if (assistant.enableMemory) {
                 memoryRepository.getMemories(assistantMemoryScope)
@@ -227,7 +369,8 @@ class HeartbeatGenerationWorkflow(
                 conversationId = conversationId,
                 memories = memories,
                 includeMemoriesInPrompt = assistant.enableMemory,
-                tools = allowedTools,
+                tools = allAvailableTools,
+                runtimeOptions = runtimeOptions,
                 maxSteps = effectiveConfig.maxToolSteps,
                 finalResponseAfterMaxSteps = true,
                 conversationSystemPrompt = storedConversation?.customSystemPrompt,
@@ -264,9 +407,9 @@ class HeartbeatGenerationWorkflow(
                 },
                 sessionIdOverride = "heartbeat-$conversationId",
                 requestSource = "Heartbeat",
-                diagnosticTurn = storedConversation?.currentMessages?.count { it.role == MessageRole.USER },
+                diagnosticTurn = generationConversationMessages.count { it.role == MessageRole.USER },
                 suppressContentLogs = !isLiveRun || config.sentinel.enabled,
-            ).catch { error ->
+            ).retryHeartbeatDisconnect(isLiveRun, runDeadline, HeartbeatNetworkReadiness.forContext(context)).catch { error ->
                 if (!isLiveRun || sentinelRun?.wasUsed() != true) throw error
                 preserveSentinelReplyOnFailure(
                     messages = generatedMessages.drop(requestMessages.size),
@@ -305,7 +448,7 @@ class HeartbeatGenerationWorkflow(
                 activityAtStart = activityAtStart,
                 expectedAssistantId = assistant.id.toString(),
             )?.let { block ->
-                experiences.recordExperience(mode, conversationId, block.name, desireState)
+                experiences.recordExperience(mode, conversationId, block.name)
                 return block.toGenerationResult()
             }
 
@@ -335,9 +478,9 @@ class HeartbeatGenerationWorkflow(
             val finalResponseRequestedTool = generatedReply?.parts
                 ?.filterIsInstance<UIMessagePart.Tool>()
                 ?.isNotEmpty() == true
-            val modelPassed = replyContent.explicitPass || replyContent.text.isBlank()
+            val modelPassed = replyContent.modelPassed()
             if (modelPassed && !sentinelUsed) {
-                experiences.recordExperience(mode, conversationId, "PASS", desireState)
+                experiences.recordExperience(mode, conversationId, "PASS")
                 return HeartbeatGenerationResult(
                     outcome = if (isLiveRun) {
                         HeartbeatGenerationOutcome.PASS
@@ -351,30 +494,6 @@ class HeartbeatGenerationWorkflow(
                 sentinelNoBodyReceipt(replyContent.explicitPass, finalResponseRequestedTool)
             } else {
                 replyContent.text
-            }
-
-            val decision = HeartbeatDecisionEngine(
-                desireState = desireState,
-                sentTexts = experiences.recentDeliveredTexts(),
-            ).evaluate(generatedText)
-            if (!decision.shouldDeliver && !sentinelUsed) {
-                experiences.recordExperience(
-                    mode = mode,
-                    conversationId = conversationId,
-                    outcome = "SKIPPED_DECISION",
-                    state = desireState,
-                    decision = decision,
-                    text = generatedText,
-                )
-                return HeartbeatGenerationResult(
-                    outcome = if (isLiveRun) {
-                        HeartbeatGenerationOutcome.PASS
-                    } else {
-                        HeartbeatGenerationOutcome.TESTED
-                    },
-                    reason = HeartbeatRunReason.NOVELTY_FILTERED,
-                    detail = "score=${formatScore(decision.score)} novelty=${formatScore(decision.novelty)}",
-                )
             }
 
             if (!isLiveRun) {
@@ -391,12 +510,21 @@ class HeartbeatGenerationWorkflow(
                     discard = voiceReplyMaterializer::discardAudio,
                 )
             }
-            val message = requireNotNull(generatedReply).heartbeatDeliveryMessage(
+            val delivery = requireNotNull(generatedReply).heartbeatDeliveryMessage(
                 text = generatedText,
                 voiceReply = voiceReply,
                 sentinelEvidence = listOfNotNull(sentinelRun?.replyScreenshotPart()),
                 toolCalls = toolCalls,
             )
+            val message = try {
+                delivery.bindHeartbeatStickers(assistant, settings.stickers) { queries ->
+                    semanticStickerMatches(settings, providerManager, queries, appScope, context.filesDir, context.cacheDir)
+                }
+            } catch (error: Exception) {
+                // 语义检索被取消时，音频尚未交给 appendReply 管理。
+                if (delivery.chatVoiceReply() != null) voiceReplyMaterializer.discardAudio(delivery)
+                throw error
+            }
             val savedConversationId = appendReply(
                 conversationId = conversationId,
                 assistant = assistant,
@@ -408,8 +536,6 @@ class HeartbeatGenerationWorkflow(
                     mode = mode,
                     conversationId = conversationId,
                     outcome = "DELIVERY_BLOCKED",
-                    state = desireState,
-                    decision = decision,
                 )
                 return HeartbeatGenerationResult(
                     outcome = HeartbeatGenerationOutcome.BUSY,
@@ -417,6 +543,9 @@ class HeartbeatGenerationWorkflow(
                 )
             }
             sentinelRun?.markReplyScreenshotDelivered()
+            message.recordHeartbeatStickerUsage { transform ->
+                settingsStore.update { latest -> latest.copy(stickers = transform(latest.stickers)) }
+            }
 
             HeartbeatUserActivity.recordAssistantMessage(
                 context = context,
@@ -429,11 +558,8 @@ class HeartbeatGenerationWorkflow(
                 mode = mode,
                 conversationId = conversationId,
                 outcome = HeartbeatPrivateExperienceStore.OUTCOME_SENT,
-                state = desireState,
-                decision = decision,
                 text = generatedText,
             )
-            updateDesireAfterDelivery(config.assistantId)
 
             HeartbeatNotifications.showMessage(
                 context = context,
@@ -445,31 +571,12 @@ class HeartbeatGenerationWorkflow(
                 outcome = HeartbeatGenerationOutcome.SENT,
                 reason = HeartbeatRunReason.MESSAGE_SENT,
             )
-        } finally { sentinelRun?.finish(modelCompleted) }
-    }
-
-    private fun currentDesireState(
-        nowMillis: Long,
-        persist: Boolean,
-        assistantId: String?,
-    ): HeartbeatDesireState {
-        val store = HeartbeatConfigStore(context, assistantId)
-        return try {
-            store.readDesireState().advance(nowMillis).also { state ->
-                if (persist) store.recordDesireState(state)
+        } finally {
+            try {
+                activeSentinel?.finish(modelCompleted)
+            } finally {
+                BackgroundGenerationGate.leave(conversationId)
             }
-        } finally {
-            store.close()
-        }
-    }
-
-    private fun updateDesireAfterDelivery(assistantId: String?) {
-        val nowMillis = System.currentTimeMillis()
-        val store = HeartbeatConfigStore(context, assistantId)
-        try {
-            store.recordDesireState(store.readDesireState().afterDelivery(nowMillis))
-        } finally {
-            store.close()
         }
     }
 
@@ -477,8 +584,6 @@ class HeartbeatGenerationWorkflow(
         mode: HeartbeatExecutionMode,
         conversationId: Uuid?,
         outcome: String,
-        state: HeartbeatDesireState? = null,
-        decision: HeartbeatThoughtDecision? = null,
         text: String? = null,
     ) {
         if (mode != HeartbeatExecutionMode.LIVE) return
@@ -487,8 +592,6 @@ class HeartbeatGenerationWorkflow(
                 createdAtMillis = System.currentTimeMillis(),
                 conversationId = conversationId?.toString(),
                 outcome = outcome,
-                pressure = decision?.pressure ?: state?.pressure(),
-                score = decision?.score,
                 text = text?.take(1_000),
             ),
         )
@@ -503,12 +606,10 @@ class HeartbeatGenerationWorkflow(
         }
     }
 
-    private fun formatScore(value: Double): String = "%.2f".format(java.util.Locale.US, value)
 
 
-    private fun updateLastUserMessageAt(messages: List<UIMessage>, assistantId: String?) {
-        val lastUserAtMillis = messages
-            .lastOrNull { it.role == MessageRole.USER }
+    private fun updateLastUserMessageAt(lastUser: UIMessage?, assistantId: String?) {
+        val lastUserAtMillis = lastUser
             ?.createdAt
             ?.toInstant(TimeZone.currentSystemDefault())
             ?.toEpochMilliseconds()
@@ -632,7 +733,7 @@ class HeartbeatGenerationWorkflow(
                 conversationId = conversationId,
                 activityAtStart = activityAtStart,
                 expectedAssistantId = assistant.id.toString(),
-                lastMessage = { chatService.getConversationFlow(conversationId).value.currentMessages.lastOrNull() },
+                lastMessage = { chatService.getConversationFlow(conversationId).value.lastMessageForDelivery() },
             ) == null
         }
         return conversationId.takeIf { appended }
@@ -652,11 +753,6 @@ class HeartbeatGenerationWorkflow(
             }
         },
     )
-
-    private fun List<UIMessage>.filterCompletedToolMessages(): List<UIMessage> =
-        filterNot { message ->
-            message.parts.any { part -> part is UIMessagePart.Tool && !part.isExecuted }
-        }
 
     companion object {
         private val GOOD_NIGHT_SYSTEM_PROMPT = """
